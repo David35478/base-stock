@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AfterHours — agent_base</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+         background: #0a0b0f; color: #e7e9ee;
+         font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  main { max-width: 34rem; padding: 2rem; }
+  h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+  h1 span { color: #0052ff; }
+  p.sub { color: #9aa1ad; margin-top: 0; }
+  ul { list-style: none; padding: 0; margin: 1.5rem 0 0; }
+  li { padding: .6rem 0; border-top: 1px solid #1d2027; display: flex; justify-content: space-between; gap: 1rem; }
+  li span:first-child { color: #9aa1ad; }
+  .ok { color: #26c281; }
+  a { color: #0052ff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  footer { margin-top: 2rem; font-size: .85rem; color: #6b7280; }
+</style>
+</head>
+<body>
+<main>
+  <h1>After<span>Hours</span></h1>
+  <p class="sub">Market-hours-aware, agent-managed rebalancer for Coinbase tokenized stocks on Base.</p>
+  <ul>
+    <li><span>Discovery (D1–D6)</span><span class="ok">complete</span></li>
+    <li><span>Tokenized stocks indexed</span><span>415</span></li>
+    <li><span>Tradable universe</span><span>6 (NVDAc, GOOGLc, AMZNc, METAc, MSFTc, AAPLc)</span></li>
+    <li><span>Unit tests</span><span class="ok">5 passing</span></li>
+    <li><span>Guardian + Executor</span><span>in build</span></li>
+  </ul>
+  <footer>Track: Agentic Stock Finance · Base Stocks Maxxing Season ·
+    code: <a href="https://github.com/David35478/agent_base">github.com/David35478/agent_base</a></footer>
+</main>
+</body>
+</html>
