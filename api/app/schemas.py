@@ -1,0 +1,59 @@
+from datetime import datetime
+
+from pydantic import BaseModel, field_validator
+
+
+class AssetOut(BaseModel):
+    contract_address: str
+    symbol: str
+    name: str
+    decimals: int
+    icon_url: str | None
+    isin: str | None
+    description: str | None
+    total_supply: float | None
+    chain: str
+    source: str
+    fetched_at: datetime
+
+
+class HoldingIn(BaseModel):
+    book: str
+    asset_address: str | None = None
+    quantity: float
+
+    @field_validator("book")
+    @classmethod
+    def book_valid(cls, v: str) -> str:
+        v = v.lower()
+        if v not in ("strategic", "tactical", "cash"):
+            raise ValueError("book must be strategic, tactical or cash")
+        return v
+
+    @field_validator("quantity")
+    @classmethod
+    def quantity_positive(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("quantity must be positive")
+        return v
+
+
+class HoldingOut(BaseModel):
+    id: int
+    book: str
+    asset_address: str | None
+    symbol: str | None
+    quantity: float
+    label: str
+    reference_price: float | None
+    price_source: str | None
+    value_usd: float | None
+
+
+class PortfolioOut(BaseModel):
+    label: str = "SIMULATED / DEMO"
+    total_value_usd: float
+    unpriced_positions: int
+    allocation_usd: dict[str, float]
+    weights: dict[str, float]
+    holdings: list[HoldingOut]

@@ -62,3 +62,24 @@ Track: Agentic Stock Finance, Base Stocks Maxxing Season. Submit by Dec 4, 2026.
 - Published the repo as **agent_base**: https://github.com/David35478/agent_base (public, master @ ddef79f).
 - Fixed before push: node_modules (613 files) had been accidentally committed; untracked it and added to .gitignore (14 tracked files now).
 - Coinbase API key will be added later as a Vercel env var, not in the repo.
+
+## 2026-11-26 — Phase 1 of Portfolio Manager (dashboard + DB + market data)
+
+What changed
+- New `PLAN.md`: phased build plan for the full Portfolio Manager (agents, debate, rebalancing, history). Phase 1 implemented this run.
+- New FastAPI backend in `api/`: SQLAlchemy 2 models (`assets`, `holdings`, `audit_log`), Alembic migration, Pydantic-validated routes (`/health`, `GET /api/assets[?search=&refresh=]`, `GET /api/assets/{address}`, `GET /api/portfolio`, `POST /api/portfolio/holdings`, `DELETE /api/portfolio/holdings/{id}`).
+- Provider adapter (`api/app/providers/`): `CoinbaseProvider` (live `api.coinbase.com/v1/tokenized-stocks`, cursor pagination via `page_token`) with automatic fallback to `SnapshotProvider` (labeled `discovery/tokens.json`). Every asset row stores `source` + `fetched_at`.
+- Deterministic quant code in `api/app/calc.py` (allocation, weights, value); unpriced positions are reported, never given invented values. Seed script `python3 -m app.seed` creates the clearly labeled SIMULATED/DEMO portfolio.
+- New Next.js 15 + TS + Tailwind v4 frontend in `web/` with the "Technical Instrument" token system (dark `#0E1214`, accent `#3ECF8E`, mono type). Pages: Overview, Markets (search across 425 live assets), Portfolio (add/remove holdings). All browser calls go same-origin through `web/src/app/api/[...path]/route.ts`, which proxies to FastAPI — no client calls to localhost:8000.
+
+Evidence
+- Live sync from the Coinbase API: 425 assets into Postgres (`source: coinbase_api`).
+- `pytest` in api/: 9 passed (deterministic calc + API roundtrip create/read/delete on real Postgres).
+- `npx vitest run`: 5 passed (existing B20/uiMultiplier conventions untouched).
+- `npm run build` in web/: passes (4 routes).
+- Browser checks (Playwright): 390px and 1280px, zero console errors, zero horizontal overflow. End-to-end: added a tactical holding via the UI, reloaded, it returned from Postgres; removed it, verified removal. Portfolio shows Strategic 20.5% / Tactical 48.3% / Cash 31.3%, total $79,969.40 from labeled reference prices.
+- Audit trail: `audit_log` records asset syncs, seeding, and every holding create/delete.
+
+How to run
+- Postgres: `mlai-service start postgres` (db `afterhours`), migrate `cd api && alembic upgrade head`, seed `python3 -m app.seed`, API `python3 -m uvicorn app.main:app --port 8000`.
+- Web: `cd web && npm run dev` (port 3000; proxies /api to :8000).
