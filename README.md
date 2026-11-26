@@ -37,11 +37,18 @@ to your public Postgres URL.
 
 ## Wallet
 
-The manager never holds keys and never signs swaps. Users connect their own
-wallet manually with **Coinbase Wallet MCP** in their LLM client and execute
-approved plans there. Optional read-only tracking (`connect_wallet` →
-`sync_wallet` → `set_autopilot`) lets the agent watch balances and file
-pending proposals on a schedule.
+Two ways to trade, both with the user's own keys:
+
+- **Manual (recommended):** each user connects their own wallet with
+  **Coinbase Wallet MCP** in their LLM client and signs every swap there.
+- **Server wallet mode (optional):** if the host sets `WALLET_MCP_URL`,
+  approving a proposal with `mode: "wallet"` routes real USDC swaps through
+  Coinbase Wallet MCP — the user's wallet still signs; a failed leg stops
+  the run and the proposal stays pending. Requires a verified wallet
+  (`POST /api/wallet/connect`).
+
+Read-only tracking: `connect_wallet` → `sync_wallet` → `set_autopilot`
+lets the agent watch balances and file pending proposals on a schedule.
 
 ## Layout
 

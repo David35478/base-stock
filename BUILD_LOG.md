@@ -237,18 +237,17 @@ Why
 Evidence
 - `docker build -t afterhours-api .` succeeded; `python -c "import app.main, app.mcp_server, app.execution"` → "imports ok" inside the image; `alembic` present. (DB boot path verified earlier: migrations + /api/health in fresh venv.)
 
-## 2026-11-26 — Simplify: MCP-first, wallet execution removed, skill added
+## 2026-11-26 — Simplify: MCP-first, skill added; wallet execution restored + deploy fixes
 
 What changed
-- Removed `api/app/execution.py` and all server-side wallet execution: the approve route no longer takes a `mode`, `/api/proposals/{id}/execution` and the `get_execution` MCP tool are gone, `ExecutionLeg` model dropped (migration `a1b2c3d4e5f6` drops the table). Users connect their own wallet manually with Coinbase Wallet MCP in their LLM client and execute approved plans there; the manager holds no keys.
-- MCP server: 24 tools, installable on any LLM (Claude Desktop/Code via stdio, ChatGPT connectors via streamable HTTP). The approve tool is simulate-only and requires human confirmation.
-- Added `skills/base-stock/SKILL.md`: install guide for any MCP client, the step-by-step workflow, and the recurring automation loop (sync, drift, research, propose, human approves).
-- README rewritten around "install on any LLM".
-- Deploy bug fix: `api/app/config.py` rewrites plain `postgresql://` / `postgres://` URLs to `postgresql+psycopg2://`. Railway-style URLs made SQLAlchemy load the uninstalled `psycopg` driver and crash.
+- **MCP-first install on any LLM**: the agent is a 25-tool MCP server (Claude Desktop/Code via stdio, ChatGPT connectors via streamable HTTP `--http`). Install steps and workflow in `README.md` and `skills/base-stock/SKILL.md` (install guide, 7-step workflow, recurring automation loop: sync, drift, research, propose, human approves).
+- **Wallets stay manual-first**: every user connects their own wallet with Coinbase Wallet MCP in their LLM client and signs every swap there; the manager holds no keys. Server-side wallet mode (`approve_proposal` with `mode:"wallet"`, `WALLET_MCP_URL` on the host) is kept as an optional path — the user's wallet still signs every swap, a failed leg stops the run and leaves the proposal pending. `api/app/execution.py`, `/api/proposals/{id}/execution` and the `get_execution` tool are all back with their tests.
+- Deploy bug fix 1: `api/app/config.py` rewrites plain `postgresql://` / `postgres://` URLs to `postgresql+psycopg2://`. Railway-style URLs made SQLAlchemy load the uninstalled `psycopg` driver and crash on boot/migrate.
+- Deploy bug fix 2: added migration `c2d3e4f5a6b7` creating `wallet_accounts` — the table never had a migration (only tests' `create_all` made it), so a fresh alembic deploy crashed with 500s on every wallet endpoint.
 - `web/`: reinstalled deps (restored the missing `node_modules/.bin/next` that broke the preview build).
 
 Evidence
-- `python3 -m pytest -q`: 39 passed (9 execution tests removed with the feature).
-- Fresh DB with a plain `postgresql://` URL: `alembic upgrade head` ran all migrations; `/api/health` returned `{"status":"ok","database":true}`; approve returned 200; removed route returned 404.
-- MCP `list_tools()`: 24 tools, no execution tool.
+- `python3 -m pytest -q`: 48 passed (all 9 execution tests restored and passing).
+- Fresh DB with a plain `postgresql://` URL: `alembic upgrade head` ran all 7 migrations; `/api/health` → `{"status":"ok","database":true}`; wallet-mode approve without a verified wallet → 409 with a clear message; `/api/proposals/{id}/execution` → 200.
+- The new migration also repairs a DB sitting at the old head `b5e8d2f4a9c1`.
 - `cd web && npm run build`: compiled successfully.

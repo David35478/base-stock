@@ -87,6 +87,34 @@ class WalletAccount(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class ExecutionLeg(Base):
+    """One swap leg of a wallet-mode proposal execution, via Coinbase Wallet MCP.
+
+    `from_amount_base_units` is the exact integer sent to the swap tool;
+    raw_response keeps the server's own answer (tx hash when present). The
+    book is never updated from an execution: the wallet's on-chain balances
+    are the source of truth and arrive through the read-only sync.
+    """
+
+    __tablename__ = "execution_legs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    proposal_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("rebalance_proposals.id"), index=True
+    )
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    book: Mapped[str] = mapped_column(String(16))
+    side: Mapped[str] = mapped_column(String(8))
+    from_token: Mapped[str] = mapped_column(String(64))
+    to_token: Mapped[str] = mapped_column(String(64))
+    from_amount_base_units: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    notional_usd_estimate: Mapped[float] = mapped_column(Numeric(20, 2))
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|confirmed|failed
+    tx_hash: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    raw_response: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 

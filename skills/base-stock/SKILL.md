@@ -46,14 +46,19 @@ research, come from the server environment (`OPENAI_API_KEY` or
 
 ## Wallet (the user's, never yours)
 
-The manager holds no keys and executes no swaps. Every user connects their
-own wallet manually with **Coinbase Wallet MCP** in their own LLM client:
-they sign every swap, and execution results live in that client.
+The manager holds no keys. Every user connects their own wallet manually
+with **Coinbase Wallet MCP** in their own LLM client: they sign every swap,
+and execution results live in that client.
 
 Optional read-only tracking (server side): `connect_wallet(address)` →
 `sync_wallet` reads on-chain Base balances via `eth_call` → `set_autopilot`
 turns on the monitoring agent, which re-syncs, checks drift and files
 pending proposals on an interval. It never approves or executes.
+
+If the deployment has `WALLET_MCP_URL` configured, `approve_proposal(id,
+mode="wallet")` can route the approved plan through Coinbase Wallet MCP
+server-side — the user's wallet still signs every swap, and a failed leg
+stops the run with the proposal left pending.
 
 ## Automation
 

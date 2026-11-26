@@ -7,15 +7,15 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
-from . import allocation, autopilot, calc, portfolio, wallet
+from . import allocation, autopilot, calc, execution, portfolio, wallet
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
 from .db import Base, SessionLocal, engine
 from .models import (AgentReportRow, AgentRun, Asset, AuditLog, DecisionRow,
-                     Holding, ProposalRow, WalletAccount)
+                     ExecutionLeg, Holding, ProposalRow, WalletAccount)
 from .schemas import (AssetOut, AutopilotIn, HoldingIn, HoldingOut,
-                      PortfolioOut, WalletConnectIn,
+                      PortfolioOut, ProposalApproveIn, WalletConnectIn,
                       WalletStatusOut)
 from .sync import assets_are_stale, sync_assets
 
@@ -249,16 +249,21 @@ def _apply_order(db, order: dict) -> None:
 
 
 @app.post("/api/proposals/{proposal_id}/approve")
-def approve_proposal(proposal_id: int):
-    """User approval: apply every order to the simulated demo portfolio.
-    Real swaps are never executed here — users connect their own wallet with
-    Coinbase Wallet MCP in their LLM client and execute approved plans there."""
+def approve_proposal(proposal_id: int, body: ProposalApproveIn | None = None):
+    """User approval. Default mode `simulated`: apply every order to the
+    simulated demo portfolio. Mode `wallet` executes the plan as real swaps
+    through Coinbase Wallet MCP — the user's own wallet signs, the manager
+    never holds keys. The simulated book is NOT touched in wallet mode; the
+    wallet's on-chain balances (via /api/wallet/sync) are the source of truth."""
+    mode = (body.mode if body else None) or "simulated"
     with SessionLocal() as db:
         r = db.get(ProposalRow, proposal_id)
         if r is None:
             raise HTTPException(404, "proposal not found")
         if r.status != "pending":
             raise HTTPException(409, f"proposal already {r.status}")
+        if mode == "wallet":
+            return _approve_wallet_mode(db, r)
         orders = r.plan_payload.get("orders", [])
         for o in orders:
             _apply_order(db, o)
@@ -269,6 +274,44 @@ def approve_proposal(proposal_id: int):
         db.commit()
         return {"id": r.id, "status": r.status, "applied_orders": len(orders),
                 "mode": "simulated"}
+
+
+def _approve_wallet_mode(db, r: ProposalRow):
+    acct = db.query(WalletAccount).one_or_none()
+    if acct is None or not acct.verified:
+        raise HTTPException(409, "wallet mode needs a verified wallet: POST /api/wallet/connect with a signature first")
+    if not execution.configured():
+        raise HTTPException(503, "Wallet MCP is not configured on the server (WALLET_MCP_URL); wallet mode is unavailable")
+    orders = r.plan_payload.get("orders", [])
+    try:
+        result = execution.execute_proposal(db, r, acct.address)
+    except execution.ExecutionError as e:
+        db.add(AuditLog(actor="execution", action="proposal.execution.refused",
+                        payload={"proposal_id": r.id, "reason": str(e)[:500]}))
+        db.commit()
+        # nothing executed: the proposal stays pending so approval can be retried
+        raise HTTPException(502, f"wallet execution refused, proposal still pending: {e}")
+    r.status = "approved" if result["failed"] is None else "execution_failed"
+    r.decided_at = datetime.now(timezone.utc)
+    db.add(AuditLog(actor="user", action="proposal.approved",
+                    payload={"proposal_id": r.id, "orders": len(orders), "mode": "wallet"}))
+    db.commit()
+    legs = db.query(ExecutionLeg).filter_by(proposal_id=r.id).order_by(ExecutionLeg.id).all()
+    return {"id": r.id, "status": r.status, "mode": "wallet",
+            "wallet": acct.address, **result,
+            "legs": execution.leg_summary(legs)}
+
+
+@app.get("/api/proposals/{proposal_id}/execution")
+def proposal_execution(proposal_id: int):
+    """Execution legs (swaps) recorded for a proposal, newest plan first."""
+    with SessionLocal() as db:
+        r = db.get(ProposalRow, proposal_id)
+        if r is None:
+            raise HTTPException(404, "proposal not found")
+        legs = db.query(ExecutionLeg).filter_by(proposal_id=proposal_id) \
+                   .order_by(ExecutionLeg.id).all()
+        return {"proposal_id": proposal_id, "legs": execution.leg_summary(legs)}
 
 
 @app.post("/api/proposals/{proposal_id}/reject")
