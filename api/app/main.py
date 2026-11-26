@@ -12,7 +12,8 @@ from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
 from .db import Base, SessionLocal, engine
-from .models import AgentRun, Asset, AuditLog, DecisionRow, Holding, ProposalRow
+from .models import (AgentReportRow, AgentRun, Asset, AuditLog, DecisionRow,
+                     Holding, ProposalRow)
 from .schemas import AssetOut, HoldingIn, HoldingOut, PortfolioOut
 from .sync import assets_are_stale, sync_assets
 
@@ -276,6 +277,95 @@ def reject_proposal(proposal_id: int):
         db.add(AuditLog(actor="user", action="proposal.rejected", payload={"proposal_id": r.id}))
         db.commit()
         return {"id": r.id, "status": r.status}
+
+
+# ---------- Phase 5: decision history, agent activity, reliability ----------
+
+
+@app.get("/api/history")
+def decision_history(limit: int = Query(default=100, ge=1, le=500)):
+    """Unified audit trail: decisions, proposals, research runs, approvals."""
+    with SessionLocal() as db:
+        events: list[dict] = []
+        for r in db.query(DecisionRow).order_by(DecisionRow.id.desc()).limit(limit).all():
+            events.append({
+                "kind": "cio_decision", "id": r.id, "run_id": r.run_id,
+                "symbol": r.symbol, "verdict": r.verdict, "action": r.action,
+                "score": float(r.score), "confidence": float(r.confidence),
+                "risk_blockers": (r.payload or {}).get("risk_blockers", []),
+                "created_at": r.created_at,
+            })
+        for p in db.query(ProposalRow).order_by(ProposalRow.id.desc()).limit(limit).all():
+            events.append({
+                "kind": "rebalance_proposal", "id": p.id, "status": p.status,
+                "orders": len(p.plan_payload.get("orders", [])),
+                "net_cash_usd": p.plan_payload.get("net_cash_usd"),
+                "created_at": p.created_at, "decided_at": p.decided_at,
+            })
+        for a in (
+            db.query(AuditLog).order_by(AuditLog.id.desc()).limit(limit).all()
+        ):
+            events.append({
+                "kind": "audit", "id": a.id, "actor": a.actor, "action": a.action,
+                "payload": a.payload, "created_at": a.created_at,
+            })
+        def _utc(dt):
+            if dt is None:
+                return None
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+        events.sort(key=lambda e: _utc(e["created_at"]) or "", reverse=True)
+        return events[:limit]
+
+
+@app.get("/api/agents/activity")
+def agent_activity(limit: int = Query(default=100, ge=1, le=500)):
+    """Per-agent stats: runs, stance distribution, avg confidence, data quality."""
+    with SessionLocal() as db:
+        rows = db.query(AgentReportRow).order_by(AgentReportRow.id.desc()).limit(limit).all()
+        stats: dict[str, dict] = {}
+        for r in rows:
+            s = stats.setdefault(r.agent, {
+                "agent": r.agent, "reports": 0,
+                "stances": {"bullish": 0, "bearish": 0, "neutral": 0, "no_view": 0},
+                "confidence_sum": 0.0,
+                "quality": {"live": 0, "snapshot": 0, "stale": 0, "unavailable": 0},
+            })
+            s["reports"] += 1
+            s["stances"][r.stance] = s["stances"].get(r.stance, 0) + 1
+            s["confidence_sum"] += float(r.output.get("confidence", 0))
+            q = r.output.get("data_quality", "unavailable")
+            s["quality"][q] = s["quality"].get(q, 0) + 1
+        out = []
+        for s in stats.values():
+            n = s.pop("reports")
+            s["reports"] = n
+            s["avg_confidence"] = round(s.pop("confidence_sum") / n, 3) if n else 0.0
+            out.append(s)
+        out.sort(key=lambda s: s["agent"])
+        return out
+
+
+@app.get("/api/health")
+def health():
+    """Reliability probe: DB, agent runs, latest decision freshness."""
+    with SessionLocal() as db:
+        try:
+            db.execute(select(1))
+            db_ok = True
+        except Exception:
+            db_ok = False
+        runs = db.query(AgentRun).count()
+        failed = db.query(AgentRun).filter(AgentRun.status == "failed").count()
+        last_dec = db.query(DecisionRow).order_by(DecisionRow.id.desc()).first()
+        return {
+            "status": "ok" if db_ok else "degraded",
+            "database": db_ok,
+            "agent_runs": runs,
+            "agent_runs_failed": failed,
+            "last_decision_at": last_dec.created_at if last_dec else None,
+            "time": datetime.now(timezone.utc),
+        }
 
 
 # ---------- Agent research (Phase 2) ----------

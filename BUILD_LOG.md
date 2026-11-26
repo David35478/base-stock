@@ -198,3 +198,30 @@ Evidence
   /research/28, /allocation, /portfolio all return 200.
 
 Next: Phase 5 — decision history + agent activity pages, subsequent evaluation, backtesting hooks.
+
+## 2026-11-26 — Phase 5: Decision history, evaluation, reliability
+
+What changed
+- API:
+  - `GET /api/history` — unified append-only audit trail (cio_decision + rebalance_proposal +
+    audit events, newest first, limit-capped). Timestamps normalized to UTC before sorting
+    (fixes a naive-vs-aware datetime comparison crash found live).
+  - `GET /api/agents/activity` — per-agent evaluation stats: report count, stance distribution,
+    average confidence, data-quality mix (live vs snapshot).
+  - `GET /api/health` — reliability probe: DB connectivity, total/failed agent runs, freshness
+    of the last CIO decision.
+- Web: new `/history` page (added to nav): Agent activity evaluation table, Reliability panel,
+  and the full Audit trail with kind badges (CIO / Proposal / Audit), wrapping at 390px.
+
+Evidence
+- pytest: 30 passed (26 prior + 4 new: history contents + newest-first ordering, agent-stat
+  shape and confidence bounds, health accuracy vs DB counts, cross-endpoint consistency).
+  vitest 5 passed. `npm run build` passes.
+- Browser at 390px and 1280px on `/history`: all three sections render with real data
+  (56 agent runs, 0 failed; audit trail of 100 events), zero console errors, no horizontal
+  overflow, no clipped text. An initial overflow at 390px was found and fixed
+  (table-fixed + flex-wrap on event rows).
+- All six nav routes (/, /markets, /research, /history, /allocation, /portfolio) return 200.
+
+Next: polish pass — pricing freshness across the board, market-hours awareness in the plan
+notes, and deployment follow-ups (FastAPI on Vercel).

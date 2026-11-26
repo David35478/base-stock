@@ -73,4 +73,4 @@ Goal: user starts a research workflow on an asset; six agents produce typed repo
 - [x] Strategic/Tactical books; drift detection; deterministic trade planner; CIO gate; user approval updates simulated portfolio
 
 ## Phase 5: Decision history, evaluation, reliability
-- [ ] Decision History + Agent Activity full pages, subsequent evaluation, backtesting hooks
+- [x] Decision History + Agent Activity full pages, subsequent evaluation, backtesting hooks
