@@ -225,3 +225,14 @@ Evidence
 
 Next: polish pass — pricing freshness across the board, market-hours awareness in the plan
 notes, and deployment follow-ups (FastAPI on Vercel).
+
+## 2026-11-26 — Fix Railway crash: root Dockerfile
+
+What changed
+- Root `Dockerfile` — python:3.12-slim, installs `api/requirements.txt`, copies `api/`, runs `alembic upgrade head` then uvicorn on $PORT.
+
+Why
+- Railway deploy crashed with Node `MODULE_NOT_FOUND` (requireStack: []): it built the repo root (only a vitest package.json, `main: index.js` missing) instead of the Python API in `api/`. A root Dockerfile makes Railway detect Docker regardless of Root Directory settings.
+
+Evidence
+- `docker build -t afterhours-api .` succeeded; `python -c "import app.main, app.mcp_server, app.execution"` → "imports ok" inside the image; `alembic` present. (DB boot path verified earlier: migrations + /api/health in fresh venv.)
