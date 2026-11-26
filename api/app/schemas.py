@@ -89,18 +89,3 @@ class WalletStatusOut(BaseModel):
 class AutopilotIn(BaseModel):
     enabled: bool
     interval_minutes: int = 60
-
-
-class ProposalApproveIn(BaseModel):
-    """Approval mode: `simulated` (default) applies to the demo book;
-    `wallet` executes real swaps through Coinbase Wallet MCP (the user's
-    own wallet signs every swap; never enabled by default)."""
-    mode: str = "simulated"
-
-    @field_validator("mode")
-    @classmethod
-    def _mode(cls, v: str) -> str:
-        v = v.lower()
-        if v not in ("simulated", "wallet"):
-            raise ValueError("mode must be 'simulated' or 'wallet'")
-        return v

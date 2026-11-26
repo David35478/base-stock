@@ -236,3 +236,19 @@ Why
 
 Evidence
 - `docker build -t afterhours-api .` succeeded; `python -c "import app.main, app.mcp_server, app.execution"` → "imports ok" inside the image; `alembic` present. (DB boot path verified earlier: migrations + /api/health in fresh venv.)
+
+## 2026-11-26 — Simplify: MCP-first, wallet execution removed, skill added
+
+What changed
+- Removed `api/app/execution.py` and all server-side wallet execution: the approve route no longer takes a `mode`, `/api/proposals/{id}/execution` and the `get_execution` MCP tool are gone, `ExecutionLeg` model dropped (migration `a1b2c3d4e5f6` drops the table). Users connect their own wallet manually with Coinbase Wallet MCP in their LLM client and execute approved plans there; the manager holds no keys.
+- MCP server: 24 tools, installable on any LLM (Claude Desktop/Code via stdio, ChatGPT connectors via streamable HTTP). The approve tool is simulate-only and requires human confirmation.
+- Added `skills/base-stock/SKILL.md`: install guide for any MCP client, the step-by-step workflow, and the recurring automation loop (sync, drift, research, propose, human approves).
+- README rewritten around "install on any LLM".
+- Deploy bug fix: `api/app/config.py` rewrites plain `postgresql://` / `postgres://` URLs to `postgresql+psycopg2://`. Railway-style URLs made SQLAlchemy load the uninstalled `psycopg` driver and crash.
+- `web/`: reinstalled deps (restored the missing `node_modules/.bin/next` that broke the preview build).
+
+Evidence
+- `python3 -m pytest -q`: 39 passed (9 execution tests removed with the feature).
+- Fresh DB with a plain `postgresql://` URL: `alembic upgrade head` ran all migrations; `/api/health` returned `{"status":"ok","database":true}`; approve returned 200; removed route returned 404.
+- MCP `list_tools()`: 24 tools, no execution tool.
+- `cd web && npm run build`: compiled successfully.

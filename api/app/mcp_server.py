@@ -41,10 +41,12 @@ mcp = MCPServer(
         "get_allocation_plan to inspect the simulated book. create_proposal "
         "generates a pending rebalance proposal; approve_proposal applies it "
         "to the simulated portfolio — always confirm with the human user "
-        "before approving. For wallet mode: connect_wallet (read-only) -> "
-        "sync_wallet to read live Base balances -> set_autopilot true so the "
-        "manager watches the wallet and files pending proposals; approval "
-        "always stays with the human."
+        "before approving. Real trading: the user connects their own wallet "
+        "with Coinbase Wallet MCP in this client, and executes the approved "
+        "plan there. Optionally connect_wallet (read-only) -> sync_wallet to "
+        "read live Base balances -> set_autopilot true so the manager watches "
+        "the wallet and files pending proposals; approval and execution "
+        "always stay with the human."
     ),
 )
 
@@ -126,15 +128,9 @@ async def create_proposal() -> str:
     return await _call("POST", "/api/proposals")
 
 
-@mcp.tool(annotations=_rw, description="Get the user's explicit approval first, then apply every order in the proposal. mode 'simulated' (default) applies to the SIMULATED portfolio; mode 'wallet' executes real swaps through Coinbase Wallet MCP — the user's own wallet signs, server config required. Never approve without a human confirmation in this conversation.")
-async def approve_proposal(proposal_id: int, mode: str = "simulated") -> str:
-    return await _call("POST", f"/api/proposals/{proposal_id}/approve",
-                       json={"mode": mode})
-
-
-@mcp.tool(annotations=_ro, description="Execution legs (swaps) recorded for a proposal in wallet mode: status, amounts and tx hashes as reported by Wallet MCP.")
-async def get_execution(proposal_id: int) -> str:
-    return await _call("GET", f"/api/proposals/{proposal_id}/execution")
+@mcp.tool(annotations=_rw, description="Get the user's explicit approval first, then apply every order in the proposal to the SIMULATED portfolio. Real swaps are never executed here — the user executes approved plans with their own Coinbase Wallet MCP in their client. Never approve without a human confirmation in this conversation.")
+async def approve_proposal(proposal_id: int) -> str:
+    return await _call("POST", f"/api/proposals/{proposal_id}/approve")
 
 
 @mcp.tool(annotations=_rw, description="Reject a pending rebalance proposal.")
