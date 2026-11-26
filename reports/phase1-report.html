@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portfolio Manager — Phase 1 Report</title>
+<style>
+  :root { --bg:#0E1214; --surface:#141B1E; --border:#2A363B; --text:#DDE6E3; --muted:#8FA39B; --heading:#F2F7F4; --accent:#3ECF8E; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:13px/1.6 ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
+  .wrap { max-width:800px; margin:0 auto; padding:40px 24px; }
+  .eyebrow { color:var(--muted); text-transform:uppercase; letter-spacing:.15em; font-size:10px; }
+  h1 { color:var(--heading); font-size:26px; letter-spacing:-0.02em; margin:6px 0 4px; }
+  h2 { color:var(--heading); font-size:15px; border-bottom:1px solid var(--border); padding-bottom:6px; margin-top:32px; }
+  .badge { display:inline-block; border:1px solid #E0B14C55; background:#E0B14C18; color:#E0B14C; padding:2px 8px; font-size:10px; }
+  table { width:100%; border-collapse:collapse; margin:12px 0; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); font-size:12px; }
+  th { color:var(--muted); text-transform:uppercase; font-size:10px; letter-spacing:.1em; }
+  td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .ok { color:var(--accent); }
+  .muted { color:var(--muted); }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:14px 16px; margin:10px 0; }
+  ul { padding-left:18px; } li { margin:4px 0; }
+  @media print { body { background:#fff; color:#111; } .card { border-color:#ddd; } h2 { color:#111; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p class="eyebrow">Portfolio Manager · Base Tokenized Stocks · <span class="badge">SIMULATED · NO TRADING</span></p>
+  <h1>Phase 1 Report — Dashboard, Database, Market Data</h1>
+  <p class="muted">Generated 2026-11-26 · data sources stamped at fetch time · reference values are not executable prices</p>
+
+  <h2>1 · Asset universe (live Coinbase API)</h2>
+  <div class="card">
+    <p><span class="ok">425 tokenized stocks</span> synced from <code>api.coinbase.com/v1/tokenized-stocks</code> (cursor pagination) into Postgres, each row storing <code>source</code> and <code>fetched_at</code>. Tokens are identified by contract address (B20, 8 decimals); metadata is treated as mutable. Automatic fallback to a labeled discovery snapshot if the live API is unavailable.</p>
+  </div>
+
+  <h2>2 · Simulated demo portfolio (labeled)</h2>
+  <table>
+    <tr><th>Book</th><th>Symbol</th><th>Quantity</th><th style="text-align:right">Value (USD)</th></tr>
+    <tr><td>Strategic</td><td>NVDAc</td><td class="num">40</td><td class="num">5,902.00</td></tr>
+    <tr><td>Strategic</td><td>GOOGLc</td><td class="num">25</td><td class="num">6,782.25</td></tr>
+    <tr><td>Strategic</td><td>AMZNc</td><td class="num">15</td><td class="num">3,682.05</td></tr>
+    <tr><td>Tactical</td><td>TSLAc</td><td class="num">10</td><td class="num">3,744.30</td></tr>
+    <tr><td>Tactical</td><td>METAc</td><td class="num">60</td><td class="num">34,858.80</td></tr>
+    <tr><td>Cash</td><td>USDC</td><td class="num">25,000</td><td class="num">25,000.00</td></tr>
+    <tr><td colspan="3"><strong>Total</strong></td><td class="num"><strong>79,969.40</strong></td></tr>
+  </table>
+  <p class="muted">Allocation: Strategic 20.5% · Tactical 48.3% · Cash 31.3%. All values computed by deterministic Python code; positions without a live reference price are reported as unpriced, never estimated.</p>
+
+  <h2>3 · Data quality &amp; disclosure</h2>
+  <ul>
+    <li>Every market datum carries its source and timestamp; freshness is shown in the UI.</li>
+    <li>Reference prices come from the discovery snapshot of DEX pool state — informational only, not executable quotes.</li>
+    <li>Tokenized stocks do not confer shareholder or voting rights; no trading, custody, or wallet keys in this MVP; not available to US users.</li>
+    <li>Audit log records asset syncs, portfolio seeding, and every holding create/delete.</li>
+  </ul>
+
+  <h2>4 · Verification evidence</h2>
+  <ul>
+    <li>pytest: <span class="ok">9 passed</span> (deterministic calc + API roundtrip on real Postgres)</li>
+    <li>vitest: <span class="ok">5 passed</span> (B20/uiMultiplier conventions)</li>
+    <li>Next.js build: <span class="ok">passing</span> (4 routes)</li>
+    <li>Browser checks at 390px and 1280px: zero console errors, no overflow; add → reload → persisted → remove cycle verified through the UI</li>
+  </ul>
+
+  <h2>5 · Next phases</h2>
+  <p class="muted">Phase 2: six AI agents with typed, validated reports · Phase 3: contrarian debate + risk + CIO verdict · Phase 4: allocation engine and rebalancing proposals with user approval · Phase 5: decision history and evaluation. Full plan in <code>PLAN.md</code>.</p>
+</div>
+</body>
+</html>
