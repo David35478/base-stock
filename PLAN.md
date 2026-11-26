@@ -74,3 +74,31 @@ Goal: user starts a research workflow on an asset; six agents produce typed repo
 
 ## Phase 5: Decision history, evaluation, reliability
 - [x] Decision History + Agent Activity full pages, subsequent evaluation, backtesting hooks
+
+## Wallet MCP execution (built 2026-11-26)
+
+`api/app/execution.py` executes an approved rebalance proposal as real swaps
+through Coinbase's Wallet MCP (https://wallet-mcp.coinbase.com); the user's own
+self-custodial Coinbase Wallet signs, the manager never holds keys.
+
+- Config (opt-in): set `WALLET_MCP_URL` (e.g. `https://wallet-mcp.coinbase.com`),
+  optionally `WALLET_MCP_AUTH_TOKEN` and `WALLET_MCP_SWAP_TOOL` (default `swap`).
+  Without `WALLET_MCP_URL` the simulated book is the only execution path.
+- API: `POST /api/proposals/{id}/approve` accepts `{"mode": "simulated"|"wallet"}`
+  (default unchanged). Wallet mode requires a verified wallet
+  (`POST /api/wallet/connect` with a signature); nothing is applied to the
+  simulated book — the wallet's on-chain balances via `POST /api/wallet/sync`
+  are the source of truth after execution.
+- Swap legs: sells (token→USDC) run before buys (USDC→token); amounts are exact
+  integers in base units. Every leg is recorded in `execution_legs` with the raw
+  MCP response and tx hash when the server returns one; a failed leg stops the
+  run, remaining legs stay `pending` and the proposal is marked
+  `execution_failed`. Pre-execution refusals leave the proposal `pending`.
+- `GET /api/proposals/{id}/execution` lists the legs; MCP tools
+  `approve_proposal(proposal_id, mode)` and `get_execution(proposal_id)` expose this
+  to LLM clients.
+- Caveat (verified against docs 2026-11-26): Coinbase's deep Wallet MCP pages were
+  unreachable, so the swap tool's argument schema is not confirmed — the client
+  verifies the tool against the server's `tools/list` and fails loudly with the
+  actual list if the name differs. Also confirm whether swaps route through Base
+  tokenized-stock contracts before production use.

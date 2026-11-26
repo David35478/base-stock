@@ -57,3 +57,50 @@ class PortfolioOut(BaseModel):
     allocation_usd: dict[str, float]
     weights: dict[str, float]
     holdings: list[HoldingOut]
+
+
+class WalletConnectIn(BaseModel):
+    address: str
+    message: str | None = None
+    signature: str | None = None
+
+    @field_validator("address")
+    @classmethod
+    def _addr(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not v.startswith("0x") or len(v) != 42:
+            raise ValueError("expected a 20-byte EVM address (0x + 40 hex)")
+        return v
+
+
+class WalletStatusOut(BaseModel):
+    address: str | None
+    verified: bool = False
+    autopilot: bool = False
+    interval_minutes: int = 60
+    last_sync_at: str | None = None
+    last_scan_at: str | None = None
+    positions: int = 0
+    total_value_usd: float | None = None
+    network: str = "base:8453"
+    execution: str = "none — read-only tracking; proposals need your approval"
+
+
+class AutopilotIn(BaseModel):
+    enabled: bool
+    interval_minutes: int = 60
+
+
+class ProposalApproveIn(BaseModel):
+    """Approval mode: `simulated` (default) applies to the demo book;
+    `wallet` executes real swaps through Coinbase Wallet MCP (the user's
+    own wallet signs every swap; never enabled by default)."""
+    mode: str = "simulated"
+
+    @field_validator("mode")
+    @classmethod
+    def _mode(cls, v: str) -> str:
+        v = v.lower()
+        if v not in ("simulated", "wallet"):
+            raise ValueError("mode must be 'simulated' or 'wallet'")
+        return v

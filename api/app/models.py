@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -70,6 +70,49 @@ class ProposalRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )
+
+
+class WalletAccount(Base):
+    """A connected (read-only) Base wallet tracked by the manager."""
+
+    __tablename__ = "wallet_accounts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    address: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    autopilot: Mapped[bool] = mapped_column(Boolean, default=False)
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ExecutionLeg(Base):
+    """One swap leg of a wallet-mode proposal execution, via Coinbase Wallet MCP.
+
+    `from_amount_base_units` is the exact integer sent to the swap tool;
+    raw_response keeps the server's own answer (tx hash when present). The
+    book is never updated from an execution: the wallet's on-chain balances
+    are the source of truth and arrive through the read-only sync.
+    """
+
+    __tablename__ = "execution_legs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    proposal_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("rebalance_proposals.id"), index=True
+    )
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    book: Mapped[str] = mapped_column(String(16))
+    side: Mapped[str] = mapped_column(String(8))
+    from_token: Mapped[str] = mapped_column(String(64))
+    to_token: Mapped[str] = mapped_column(String(64))
+    from_amount_base_units: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    notional_usd_estimate: Mapped[float] = mapped_column(Numeric(20, 2))
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|confirmed|failed
+    tx_hash: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    raw_response: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class AuditLog(Base):

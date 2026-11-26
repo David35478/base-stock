@@ -41,7 +41,10 @@ mcp = MCPServer(
         "get_allocation_plan to inspect the simulated book. create_proposal "
         "generates a pending rebalance proposal; approve_proposal applies it "
         "to the simulated portfolio — always confirm with the human user "
-        "before approving."
+        "before approving. For wallet mode: connect_wallet (read-only) -> "
+        "sync_wallet to read live Base balances -> set_autopilot true so the "
+        "manager watches the wallet and files pending proposals; approval "
+        "always stays with the human."
     ),
 )
 
@@ -123,9 +126,15 @@ async def create_proposal() -> str:
     return await _call("POST", "/api/proposals")
 
 
-@mcp.tool(annotations=_rw, description="Get the user's explicit approval first, then apply every order in the proposal to the SIMULATED portfolio. Never approve without a human confirmation in this conversation.")
-async def approve_proposal(proposal_id: int) -> str:
-    return await _call("POST", f"/api/proposals/{proposal_id}/approve")
+@mcp.tool(annotations=_rw, description="Get the user's explicit approval first, then apply every order in the proposal. mode 'simulated' (default) applies to the SIMULATED portfolio; mode 'wallet' executes real swaps through Coinbase Wallet MCP — the user's own wallet signs, server config required. Never approve without a human confirmation in this conversation.")
+async def approve_proposal(proposal_id: int, mode: str = "simulated") -> str:
+    return await _call("POST", f"/api/proposals/{proposal_id}/approve",
+                       json={"mode": mode})
+
+
+@mcp.tool(annotations=_ro, description="Execution legs (swaps) recorded for a proposal in wallet mode: status, amounts and tx hashes as reported by Wallet MCP.")
+async def get_execution(proposal_id: int) -> str:
+    return await _call("GET", f"/api/proposals/{proposal_id}/execution")
 
 
 @mcp.tool(annotations=_rw, description="Reject a pending rebalance proposal.")
@@ -166,6 +175,28 @@ async def get_history(limit: int = 100) -> str:
 @mcp.tool(annotations=_ro, description="Per-agent evaluation stats: report counts, stance distribution, average confidence, live-vs-snapshot data mix.")
 async def get_agent_activity() -> str:
     return await _call("GET", "/api/agents/activity")
+
+
+@mcp.tool(annotations=_ro, description="Connected Base wallet status: address, verification, autopilot state, last sync/scan, tracked positions and value. Read-only tracking; the manager never holds keys.")
+async def get_wallet_status() -> str:
+    return await _call("GET", "/api/wallet/status")
+
+
+@mcp.tool(annotations=_rw, description="Connect (or re-verify) a Base wallet to track by address. Pass message+signature from the wallet for verified ownership; without them it is unverified read-only tracking of public balances.")
+async def connect_wallet(address: str, message: str | None = None, signature: str | None = None) -> str:
+    return await _call("POST", "/api/wallet/connect",
+                       json={"address": address, "message": message, "signature": signature})
+
+
+@mcp.tool(annotations=_rw, description="Read the wallet's live on-chain USDC + tokenized-stock balances on Base via eth_call and replace the tracked holdings. Fails loudly if the Base RPC is unreachable — never invents balances.")
+async def sync_wallet() -> str:
+    return await _call("POST", "/api/wallet/sync")
+
+
+@mcp.tool(annotations=_rw, description="Turn the autopilot monitoring agent on/off for the connected wallet (interval_minutes between scans, min 5). When on, it re-syncs balances, checks drift and files PENDING rebalance proposals — it never approves or executes anything; approval stays with the human.")
+async def set_autopilot(enabled: bool, interval_minutes: int = 60) -> str:
+    return await _call("POST", "/api/wallet/autopilot",
+                       json={"enabled": enabled, "interval_minutes": interval_minutes})
 
 
 def main() -> None:

@@ -7,14 +7,16 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
-from . import allocation, calc, portfolio
+from . import allocation, autopilot, calc, execution, portfolio, wallet
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
 from .db import Base, SessionLocal, engine
 from .models import (AgentReportRow, AgentRun, Asset, AuditLog, DecisionRow,
-                     Holding, ProposalRow)
-from .schemas import AssetOut, HoldingIn, HoldingOut, PortfolioOut
+                     ExecutionLeg, Holding, ProposalRow, WalletAccount)
+from .schemas import (AssetOut, AutopilotIn, HoldingIn, HoldingOut,
+                      PortfolioOut, ProposalApproveIn, WalletConnectIn,
+                      WalletStatusOut)
 from .sync import assets_are_stale, sync_assets
 
 logging.basicConfig(level=logging.INFO)
@@ -33,7 +35,9 @@ _fastapi_docs = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
+    task = autopilot.start()
     yield
+    autopilot.stop(task)
 
 
 app = FastAPI(**_fastapi_docs, lifespan=lifespan)
@@ -245,14 +249,21 @@ def _apply_order(db, order: dict) -> None:
 
 
 @app.post("/api/proposals/{proposal_id}/approve")
-def approve_proposal(proposal_id: int):
-    """User approval: apply every order to the simulated portfolio."""
+def approve_proposal(proposal_id: int, body: ProposalApproveIn | None = None):
+    """User approval. Default mode `simulated`: apply every order to the
+    simulated demo portfolio. Mode `wallet` executes the plan as real swaps
+    through Coinbase Wallet MCP — the user's own wallet signs, the manager
+    never holds keys. The simulated book is NOT touched in wallet mode; the
+    wallet's on-chain balances (via /api/wallet/sync) are the source of truth."""
+    mode = (body.mode if body else None) or "simulated"
     with SessionLocal() as db:
         r = db.get(ProposalRow, proposal_id)
         if r is None:
             raise HTTPException(404, "proposal not found")
         if r.status != "pending":
             raise HTTPException(409, f"proposal already {r.status}")
+        if mode == "wallet":
+            return _approve_wallet_mode(db, r)
         orders = r.plan_payload.get("orders", [])
         for o in orders:
             _apply_order(db, o)
@@ -261,7 +272,46 @@ def approve_proposal(proposal_id: int):
         db.add(AuditLog(actor="user", action="proposal.approved",
                         payload={"proposal_id": r.id, "orders": len(orders)}))
         db.commit()
-        return {"id": r.id, "status": r.status, "applied_orders": len(orders)}
+        return {"id": r.id, "status": r.status, "applied_orders": len(orders),
+                "mode": "simulated"}
+
+
+def _approve_wallet_mode(db, r: ProposalRow):
+    acct = db.query(WalletAccount).one_or_none()
+    if acct is None or not acct.verified:
+        raise HTTPException(409, "wallet mode needs a verified wallet: POST /api/wallet/connect with a signature first")
+    if not execution.configured():
+        raise HTTPException(503, "Wallet MCP is not configured on the server (WALLET_MCP_URL); wallet mode is unavailable")
+    orders = r.plan_payload.get("orders", [])
+    try:
+        result = execution.execute_proposal(db, r, acct.address)
+    except execution.ExecutionError as e:
+        db.add(AuditLog(actor="execution", action="proposal.execution.refused",
+                        payload={"proposal_id": r.id, "reason": str(e)[:500]}))
+        db.commit()
+        # nothing executed: the proposal stays pending so approval can be retried
+        raise HTTPException(502, f"wallet execution refused, proposal still pending: {e}")
+    r.status = "approved" if result["failed"] is None else "execution_failed"
+    r.decided_at = datetime.now(timezone.utc)
+    db.add(AuditLog(actor="user", action="proposal.approved",
+                    payload={"proposal_id": r.id, "orders": len(orders), "mode": "wallet"}))
+    db.commit()
+    legs = db.query(ExecutionLeg).filter_by(proposal_id=r.id).order_by(ExecutionLeg.id).all()
+    return {"id": r.id, "status": r.status, "mode": "wallet",
+            "wallet": acct.address, **result,
+            "legs": execution.leg_summary(legs)}
+
+
+@app.get("/api/proposals/{proposal_id}/execution")
+def proposal_execution(proposal_id: int):
+    """Execution legs (swaps) recorded for a proposal, newest plan first."""
+    with SessionLocal() as db:
+        r = db.get(ProposalRow, proposal_id)
+        if r is None:
+            raise HTTPException(404, "proposal not found")
+        legs = db.query(ExecutionLeg).filter_by(proposal_id=proposal_id) \
+                   .order_by(ExecutionLeg.id).all()
+        return {"proposal_id": proposal_id, "legs": execution.leg_summary(legs)}
 
 
 @app.post("/api/proposals/{proposal_id}/reject")
@@ -491,3 +541,83 @@ def list_decisions(limit: int = Query(default=50, ge=1, le=200)):
             }
             for r in rows
         ]
+
+
+# ---------- Wallet connection (read-only, Base) + autopilot ----------
+
+
+def _wallet_status(db) -> WalletStatusOut:
+    acct = db.query(WalletAccount).one_or_none()
+    if acct is None:
+        return WalletStatusOut(address=None)
+    positions = db.query(Holding).filter_by(label=wallet.WALLET_LABEL).count()
+    if not positions:
+        return WalletStatusOut(
+            address=acct.address, verified=acct.verified, autopilot=acct.autopilot,
+            interval_minutes=acct.interval_minutes,
+            last_sync_at=acct.last_sync_at.isoformat() if acct.last_sync_at else None,
+            last_scan_at=acct.last_scan_at.isoformat() if acct.last_scan_at else None,
+            positions=0, total_value_usd=None)
+    pos = portfolio.load_positions(db)
+    wallet_pos = [p for p in pos if p.book == "cash"] + [
+        p for p in pos if p.book != "cash"]
+    total = sum((p.quantity * p.reference_price or 0.0) if p.reference_price is not None else 0.0
+                for p in wallet_pos)
+    return WalletStatusOut(
+        address=acct.address,
+        verified=acct.verified,
+        autopilot=acct.autopilot,
+        interval_minutes=acct.interval_minutes,
+        last_sync_at=acct.last_sync_at.isoformat() if acct.last_sync_at else None,
+        last_scan_at=acct.last_scan_at.isoformat() if acct.last_scan_at else None,
+        positions=positions,
+        total_value_usd=total,
+    )
+
+
+@app.get("/api/wallet/status", response_model=WalletStatusOut)
+def wallet_status():
+    with SessionLocal() as db:
+        return _wallet_status(db)
+
+
+@app.post("/api/wallet/connect", response_model=WalletStatusOut, status_code=201)
+def wallet_connect(body: WalletConnectIn):
+    """Track a Base wallet. With message+signature it verifies ownership (EIP-191);
+    without them it is unverified read-only tracking of public balances."""
+    with SessionLocal() as db:
+        wallet.connect_wallet(db, body.address, body.message, body.signature)
+        return _wallet_status(db)
+
+
+@app.post("/api/wallet/sync", response_model=WalletStatusOut)
+def wallet_sync():
+    """Read live on-chain balances via eth_call and replace wallet-labeled holdings."""
+    with SessionLocal() as db:
+        acct = db.query(WalletAccount).one_or_none()
+        if acct is None:
+            raise HTTPException(404, "no wallet connected; POST /api/wallet/connect first")
+        try:
+            wallet.sync_wallet_holdings(db, acct.address)
+        except Exception as e:
+            raise HTTPException(502, f"Base RPC failed: {e}")
+        return _wallet_status(db)
+
+
+@app.post("/api/wallet/autopilot", response_model=WalletStatusOut)
+def wallet_autopilot(body: AutopilotIn):
+    """Turn the monitoring agent on/off. It files pending proposals only —
+    approval and any future execution always stay with the human."""
+    with SessionLocal() as db:
+        acct = db.query(WalletAccount).one_or_none()
+        if acct is None:
+            raise HTTPException(404, "no wallet connected; POST /api/wallet/connect first")
+        if body.enabled and not acct.verified:
+            raise HTTPException(409, "verify wallet ownership (sign) before enabling autopilot")
+        acct.autopilot = body.enabled
+        acct.interval_minutes = max(5, min(1440, body.interval_minutes))
+        db.add(AuditLog(actor="user", action="autopilot.set",
+                        payload={"enabled": acct.autopilot,
+                                 "interval_minutes": acct.interval_minutes}))
+        db.commit()
+        return _wallet_status(db)

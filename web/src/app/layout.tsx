@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import "./globals.css";
+import { WalletProviders } from "./wallet-provider";
 
 export const metadata: Metadata = {
   title: "Portfolio Manager — Base Tokenized Stocks",
@@ -15,12 +16,14 @@ const NAV = [
   { href: "/history", label: "History" },
   { href: "/allocation", label: "Allocation" },
   { href: "/portfolio", label: "Portfolio" },
+  { href: "/wallet", label: "Wallet" },
 ];
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
       <body className="min-h-screen bg-bg text-text antialiased">
+        <WalletProviders>
         <header className="border-b border-border bg-surface">
           <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
             <Link href="/" className="text-heading text-sm font-bold tracking-tight">
@@ -49,6 +52,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           or voting rights. Portfolios shown are simulated demo data; no trading, custody, or wallet
           keys. Not available to US users.
         </footer>
+        </WalletProviders>
       </body>
     </html>
   );
