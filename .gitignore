@@ -1,2 +1,4 @@
 node_modules/
 vendor/base-std/
+web/.next/
+web/node_modules/
