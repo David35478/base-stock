@@ -120,3 +120,47 @@ Evidence
   pytest (headless keyboard on <select> can't drive it in the browser check; API test covers it).
 
 Next: Phase 3 — structured debate, Risk Manager portfolio checks, CIO evidence-weighted verdict.
+
+## 2026-11-26 — Phase 3: Debate, Risk Manager, CIO decision
+
+What changed
+- `api/app/agents/debate.py` — deterministic bull/bear debate over the six validated reports.
+  Evidence pool: bullish reports back the bull, bearish the bear, neutral/no_view are undecided
+  weight; item weight = confidence x data-quality (live 1.0 / snapshot 0.6 / stale 0.3 / none 0).
+  Round 1 openings; rounds 2–3 each side may challenge the opponent's weakest item (combined
+  weight < 0.5) and halve its scoring weight; early end when both rest; hard cap 3 rounds.
+  Shares recomputed after every turn. Identical replay guaranteed (tested).
+- `api/app/agents/risk.py` — Risk Manager, deterministic portfolio-level checks on the whole demo
+  book + universe snapshot: pricing coverage (any unpriced position fails => blocked), max single
+  weight (fail >50%, warn >35%), cash buffer (warn <5%), thinnest held-pool liquidity
+  (fail <$50k, warn <$250k). Missing inputs => `skip` with reason, never an invented number.
+- `api/app/agents/cio.py` — CIO: score = weighted bull share − weighted bear share; verdict
+  bearish ≤ −0.25, bullish ≥ +0.25, else neutral; a risk block overrides to action `blocked`
+  with the failing checks named; rationale cites the highest-weight supporting evidence, dissent
+  the opposing evidence; mode always `deterministic`; no execution, monitor only.
+- `api/app/agents/state.py` — DebateRecord/RiskReport/DecisionRecord typed models;
+  `report_weight`; MAX_ROUNDS=3.
+- `api/app/portfolio.py` — shared loader: demo-book positions with labeled snapshot prices +
+  universe rows for the Risk Manager.
+- DB: `cio_decisions` table (migration `3c81a2f0e7b4`) storing the full decision payload;
+  every CIO decision writes an `audit_log` row (`actor=cio`, action=`decision.recorded`).
+- API: `GET /api/research/runs/{id}/decision`, `GET /api/decisions` (history); run detail now
+  returns debate/risk/decision.
+- Web: run report page shows CIO Decision (verdict, score, confidence, rationale vs dissent),
+  Risk Manager (per-check status badges) and Debate (per-round statements + bull/bear/undecided
+  weight bars), above the six agent cards.
+
+Evidence
+- pytest: 22 passed (17 prior + 5 new in `api/tests/test_phase3.py`: debate determinism/bounds,
+  challenge never discounts strong evidence, risk skip/block behavior, CIO block override,
+  full-run decision + audit row). vitest: 5 passed. `npm run build`: passes.
+- Alembic head: `3c81a2f0e7b4`.
+- Live NVDAc run #28: 6/6 agents neutral/no_view on current data => debate contested
+  (bull 0% / bear 0%), Risk Manager overall WARN (METAc 43.6% of book, cash 31.3%, thinnest
+  pool $424,763), CIO: NEUTRAL · MONITOR, score +0.00, conf 0%, recorded to `cio_decisions`
+  + audit log. Honest zero-evidence outcome, not a bug: no agent produced a directional stance.
+- Browser at 390px and 1280px on `/research/28`: CIO/Risk/Debate panels render, zero console
+  errors, no failed requests, no horizontal overflow, no clipped text.
+
+Next: Phase 4 — Strategic/Tactical books, drift detection, deterministic trade planner, CIO gate,
+user approval updates the simulated portfolio.

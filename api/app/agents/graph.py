@@ -14,8 +14,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import agents as agent_mod
+from .cio import run_cio
 from .data import load_context
-from ..models import AgentReportRow, AgentRun, AuditLog
+from .debate import run_debate
+from .risk import run_risk
+from ..models import AgentReportRow, AgentRun, AuditLog, DecisionRow
+from ..portfolio import load_positions, universe_rows
 from .state import NODES, AgentReport, ResearchState
 
 logger = logging.getLogger(__name__)
@@ -41,6 +45,39 @@ def _persist_report(db: Session, run_id: int, report: AgentReport) -> None:
         )
     )
     db.commit()
+
+
+def _persist_decision(db: Session, run: AgentRun, state: ResearchState) -> None:
+    decision = state.decision
+    assert decision is not None
+    row = DecisionRow(
+        run_id=run.id,
+        asset_address=run.asset_address,
+        symbol=run.symbol,
+        verdict=decision.verdict,
+        action=decision.action,
+        confidence=decision.confidence,
+        score=decision.score,
+        payload=decision.model_dump(mode="json"),
+    )
+    db.add(row)
+    db.add(
+        AuditLog(
+            actor="cio",
+            action="decision.recorded",
+            payload={
+                "run_id": run.id,
+                "asset_address": run.asset_address,
+                "verdict": decision.verdict,
+                "action": decision.action,
+                "score": decision.score,
+                "risk_blockers": decision.risk_blockers,
+            },
+        )
+    )
+    db.commit()
+    decision.decision_id = row.id
+    decision.created_at = row.created_at
 
 
 def start_run(db: Session, address: str) -> ResearchState:
@@ -87,6 +124,21 @@ def _execute(db: Session, run: AgentRun, ctx, state: ResearchState) -> ResearchS
             _persist_report(db, run.id, report)
         state.status = "complete"
         _persist_state(db, run, state)
+        for stage in ("debate", "risk", "cio"):
+            if stage in state.completed_stages:
+                continue
+            if stage == "debate":
+                state.debate = run_debate(state.reports)
+            elif stage == "risk":
+                state.risk = run_risk(load_positions(db), universe_rows())
+            elif stage == "cio":
+                if state.debate is None or state.risk is None:
+                    raise RuntimeError("debate/risk stages must run before the CIO")
+                state.decision = run_cio(state.reports, state.debate, state.risk)
+                _persist_state(db, run, state)
+                _persist_decision(db, run, state)
+            state.completed_stages.append(stage)
+            _persist_state(db, run, state)
     except Exception as exc:  # checkpoint the failure, don't lose prior nodes
         logger.exception("research run %s failed", run.id)
         state.status = "failed"
@@ -127,5 +179,9 @@ def get_run(db: Session, run_id: int) -> dict | None:
         "created_at": run.created_at,
         "updated_at": run.updated_at,
         "reports": [r.output for r in rows] or [rep.model_dump(mode="json") for rep in state.reports.values()],
+        "debate": state.debate.model_dump(mode="json") if state.debate else None,
+        "risk": state.risk.model_dump(mode="json") if state.risk else None,
+        "decision": state.decision.model_dump(mode="json") if state.decision else None,
+        "completed_stages": state.completed_stages,
         "error": state.error,
     }

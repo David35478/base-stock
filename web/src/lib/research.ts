@@ -40,6 +40,74 @@ export interface RunSummary {
   agents_done: number;
 }
 
+export interface EvidenceItem {
+  agent: AgentName;
+  claim: string;
+  weight: number;
+  data_quality: DataQuality;
+  discounted: boolean;
+}
+
+export interface DebateScores {
+  bull_share: number;
+  bear_share: number;
+  neutral_share: number;
+}
+
+export interface DebateTurn {
+  side: "bull" | "bear";
+  action: "opening" | "challenge" | "rest";
+  challenged_agent: AgentName | null;
+  statement: string;
+  evidence: EvidenceItem[];
+  score_after: DebateScores;
+}
+
+export interface DebateRound {
+  round: number;
+  bull: DebateTurn;
+  bear: DebateTurn;
+}
+
+export interface DebateRecord {
+  rounds: DebateRound[];
+  scores: DebateScores;
+  outcome: "bull_favored" | "bear_favored" | "contested";
+  mode: "deterministic";
+  summary: string;
+}
+
+export interface RiskCheck {
+  name: string;
+  status: "pass" | "warn" | "fail" | "skip";
+  detail: string;
+  metric: number | null;
+  threshold: number | null;
+}
+
+export interface RiskReport {
+  checks: RiskCheck[];
+  overall: "pass" | "warn" | "fail";
+  blocked: boolean;
+  sources: SourceRef[];
+}
+
+export interface DecisionRecord {
+  verdict: Stance;
+  action: "monitor" | "blocked";
+  confidence: number;
+  score: number;
+  effective_evidence: number;
+  rationale: EvidenceItem[];
+  dissent: EvidenceItem[];
+  risk_blockers: string[];
+  debate_outcome: string | null;
+  summary: string;
+  mode: "deterministic";
+  decision_id: number | null;
+  created_at: string | null;
+}
+
 export interface RunDetail {
   run_id: number;
   asset_address: string;
@@ -48,7 +116,28 @@ export interface RunDetail {
   created_at: string;
   updated_at: string | null;
   reports: AgentReport[];
+  debate: DebateRecord | null;
+  risk: RiskReport | null;
+  decision: DecisionRecord | null;
+  completed_stages: string[];
   error: string | null;
+}
+
+export function listDecisions(): Promise<
+  {
+    id: number;
+    run_id: number;
+    symbol: string | null;
+    asset_address: string;
+    verdict: string;
+    action: string;
+    confidence: number;
+    score: number;
+    risk_blockers: string[];
+    created_at: string | null;
+  }[]
+> {
+  return apiFetch("/api/decisions");
 }
 
 export const AGENT_LABELS: Record<AgentName, string> = {

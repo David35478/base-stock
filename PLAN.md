@@ -66,8 +66,8 @@ Goal: user starts a research workflow on an asset; six agents produce typed repo
 - [x] Research report page with data-quality badges
 
 ## Phase 3: Debate, risk, CIO decision
-- [ ] ≤3-round structured debate; Risk Manager portfolio-level checks; CIO evidence-weighted verdict
-- [ ] Decision saved to audit log with full report
+- [x] ≤3-round structured debate; Risk Manager portfolio-level checks; CIO evidence-weighted verdict
+- [x] Decision saved to audit log with full report
 
 ## Phase 4: Portfolios, allocation engine, rebalancing proposals
 - [ ] Strategic/Tactical books; drift detection; deterministic trade planner; CIO gate; user approval updates simulated portfolio

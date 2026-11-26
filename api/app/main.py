@@ -6,13 +6,12 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
-from . import calc
+from . import calc, portfolio
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
-from .config import UNIVERSE_PATH
 from .db import Base, SessionLocal, engine
-from .models import Asset, AuditLog, Holding
+from .models import AgentRun, Asset, AuditLog, DecisionRow, Holding
 from .schemas import AssetOut, HoldingIn, HoldingOut, PortfolioOut
 from .sync import assets_are_stale, sync_assets
 
@@ -43,13 +42,7 @@ app.add_middleware(
 
 def _reference_prices() -> tuple[dict[str, float], str, str]:
     """DEX reference prices from the discovery snapshot (labeled, not executable)."""
-    try:
-        with open(UNIVERSE_PATH) as f:
-            rows = json.load(f)
-        prices = {r["address"].lower(): float(r["dex_price"]) for r in rows if "dex_price" in r}
-        return prices, "discovery_snapshot", "snapshot"
-    except Exception:
-        return {}, "unavailable", "unavailable"
+    return portfolio.reference_prices()
 
 
 @app.get("/health")
@@ -80,7 +73,7 @@ def get_asset(address: str):
 
 
 def _positions(db) -> list[tuple[Holding, calc.Position]]:
-    prices, source, _ = _reference_prices()
+    prices, source, _ = portfolio.reference_prices()
     addresses = [h.asset_address for h in db.query(Holding).all() if h.asset_address]
     assets = {a.contract_address: a for a in db.query(Asset).filter(Asset.contract_address.in_(addresses or [""]))}
     out = []
@@ -241,3 +234,44 @@ def resume_research_run(run_id: int):
             "completed_nodes": state.completed_nodes,
             "error": state.error,
         }
+
+
+# ---------- Phase 3: debate, risk, CIO decision ----------
+
+
+@app.get("/api/research/runs/{run_id}/decision")
+def get_run_decision(run_id: int):
+    with SessionLocal() as db:
+        row = db.get(AgentRun, run_id)
+        if row is None:
+            raise HTTPException(404, "run not found")
+        stored = row.state or {}
+        if not stored.get("decision"):
+            raise HTTPException(404, "decision not produced yet for this run")
+        return stored["decision"]
+
+
+@app.get("/api/decisions")
+def list_decisions(limit: int = Query(default=50, ge=1, le=200)):
+    with SessionLocal() as db:
+        rows = (
+            db.query(DecisionRow)
+            .order_by(DecisionRow.id.desc())
+            .limit(limit)
+            .all()
+        )
+        return [
+            {
+                "id": r.id,
+                "run_id": r.run_id,
+                "symbol": r.symbol,
+                "asset_address": r.asset_address,
+                "verdict": r.verdict,
+                "action": r.action,
+                "confidence": float(r.confidence),
+                "score": float(r.score),
+                "risk_blockers": (r.payload or {}).get("risk_blockers", []),
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ]
