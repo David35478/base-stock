@@ -62,7 +62,8 @@ export default function OverviewPage() {
         {pf.loading ? (
           <div className="p-4"><Skeleton rows={4} /></div>
         ) : pf.data ? (
-          <table className="w-full text-left text-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full table-fixed text-left text-xs">
             <thead className="text-[10px] uppercase tracking-wider text-muted">
               <tr>
                 <th className="px-4 py-2">Book</th>
@@ -84,6 +85,7 @@ export default function OverviewPage() {
               ))}
             </tbody>
           </table>
+          </div>
         ) : null}
       </section>
 
