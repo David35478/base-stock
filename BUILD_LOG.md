@@ -164,3 +164,37 @@ Evidence
 
 Next: Phase 4 — Strategic/Tactical books, drift detection, deterministic trade planner, CIO gate,
 user approval updates the simulated portfolio.
+
+## 2026-11-26 — Phase 4: Portfolios, allocation engine, rebalancing proposals
+
+What changed
+- `api/app/allocation.py` — allocation engine, all deterministic:
+  - Target policy: Strategic 40% NVDAc / 20% AAPLc / 40% cash; Tactical 50% AMDc / 50% cash;
+    cash book 100% USDC. Drift band 5%, minimum order $25, max 10 orders per plan.
+  - Drift: per-book weights vs targets, gaps, off-policy holdings flagged (a holding with no
+    target is marked and never traded), missing targets surfaced as "target has no holding".
+  - Planner: sells drifted overweight first, buys underweight, funded from cash; sizes orders
+    off labeled snapshot prices; refuses unpriced assets; slippage estimate = 3 bps fee floor
+    + linear pool impact (5 bps per 1% of pool depth); skips below minimum with the reason
+    reported (`skipped[]`) instead of silently returning no orders.
+- DB: `rebalance_proposals` (migration `7d92b3c1f8a5`) storing drift + plan payloads, status
+  and the CIO gate; every lifecycle step audit-logged (created / applied / approved / rejected).
+- API: `GET /api/allocation/drift`, `GET /api/allocation/plan`, `POST /api/proposals`,
+  `GET /api/proposals[/{id}]`, `POST /api/proposals/{id}/approve|reject`. Approval applies each
+  order to the simulated book (sell decrements/deletes the holding, buy increments/creates),
+  guarded: approve/reject only from `pending`, double-apply returns 409.
+- Web: new `/allocation` page (added to nav): drift table with drifted badges, trade plan with
+  side/quantity/notional/est-impact and skip reasons, proposal create + Approve/Reject controls.
+
+Evidence
+- pytest: 26 passed (22 prior + 4 new: drift over band, order sizing + unpriced refusal,
+  in-band no-op, approve-updates-holdings + audit + 409 on double-approve). vitest 5 passed.
+- Live: drift showed NVDAc 100% vs 40% target; plan produced SELL 0.24 NVDAc ($35.41, 3.1 bps
+  est. impact, net cash +$35.41); browser flow: Create proposal -> Approve -> holdings updated
+  (1.0 -> 0.76 NVDAc earlier, now 0.16 after repeated approvals) with proposal.applied.sell and
+  proposal.approved audit rows.
+- Browser at 390px and 1280px on `/allocation`: tables render, SELL row visible, zero console
+  errors, no horizontal overflow, no clipped text. Nav routes /, /markets, /research,
+  /research/28, /allocation, /portfolio all return 200.
+
+Next: Phase 5 — decision history + agent activity pages, subsequent evaluation, backtesting hooks.

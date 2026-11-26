@@ -1,17 +1,18 @@
 import json
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
-from . import calc, portfolio
+from . import allocation, calc, portfolio
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
 from .db import Base, SessionLocal, engine
-from .models import AgentRun, Asset, AuditLog, DecisionRow, Holding
+from .models import AgentRun, Asset, AuditLog, DecisionRow, Holding, ProposalRow
 from .schemas import AssetOut, HoldingIn, HoldingOut, PortfolioOut
 from .sync import assets_are_stale, sync_assets
 
@@ -150,6 +151,131 @@ def delete_holding(holding_id: int):
         db.delete(h)
         db.add(AuditLog(actor="user", action="holding.delete", payload={"id": holding_id}))
         db.commit()
+
+
+# ---------- Phase 4: allocation, drift, rebalancing proposals ----------
+
+
+@app.get("/api/allocation/drift")
+def get_drift():
+    with SessionLocal() as db:
+        positions = portfolio.load_positions(db)
+        return {"drift": allocation.drift(positions),
+                "targets": allocation.TARGETS, "band": allocation.BAND}
+
+
+@app.get("/api/allocation/plan")
+def get_plan():
+    with SessionLocal() as db:
+        positions = portfolio.load_positions(db)
+        return allocation.plan(positions, portfolio.universe_rows())
+
+
+@app.post("/api/proposals", status_code=201)
+def create_proposal():
+    """Generate a rebalance proposal (drift + trade plan) pending approval."""
+    with SessionLocal() as db:
+        positions = portfolio.load_positions(db)
+        drift_rows = allocation.drift(positions)
+        plan = allocation.plan(positions, portfolio.universe_rows())
+        row = ProposalRow(drift_payload={"rows": drift_rows}, plan_payload=plan, status="pending")
+        db.add(row)
+        db.add(AuditLog(actor="allocation_engine", action="proposal.created",
+                        payload={"orders": len(plan["orders"])}))
+        db.commit()
+        return {"id": row.id, "status": row.status, "orders": plan["orders"],
+                "net_cash_usd": plan.get("net_cash_usd"), "created_at": row.created_at}
+
+
+@app.get("/api/proposals")
+def list_proposals(limit: int = Query(default=50, ge=1, le=200)):
+    with SessionLocal() as db:
+        rows = db.query(ProposalRow).order_by(ProposalRow.id.desc()).limit(limit).all()
+        return [
+            {
+                "id": r.id, "status": r.status,
+                "orders": len(r.plan_payload.get("orders", [])),
+                "net_cash_usd": r.plan_payload.get("net_cash_usd"),
+                "created_at": r.created_at, "decided_at": r.decided_at,
+            }
+            for r in rows
+        ]
+
+
+@app.get("/api/proposals/{proposal_id}")
+def get_proposal(proposal_id: int):
+    with SessionLocal() as db:
+        r = db.get(ProposalRow, proposal_id)
+        if r is None:
+            raise HTTPException(404, "proposal not found")
+        return {"id": r.id, "status": r.status, "drift": r.drift_payload,
+                "plan": r.plan_payload, "cio_gate": r.cio_gate,
+                "created_at": r.created_at, "decided_at": r.decided_at}
+
+
+def _apply_order(db, order: dict) -> None:
+    """Apply one planned order to the simulated book: adjust the existing
+    holding, or create one when the target symbol is not held yet."""
+    addr = order["asset_address"]
+    qty = float(order["quantity"])
+    if order["side"] == "sell":
+        held = db.query(Holding).filter(Holding.asset_address == addr,
+                                        Holding.book == order["book"]).all()
+        remaining = qty
+        for h in held:
+            if remaining <= 0:
+                break
+            take = min(float(h.quantity), remaining)
+            h.quantity = float(h.quantity) - take
+            remaining -= take
+            if h.quantity <= 0:
+                db.delete(h)
+    else:
+        h = db.query(Holding).filter(Holding.asset_address == addr,
+                                     Holding.book == order["book"]).first()
+        if h:
+            h.quantity = float(h.quantity) + qty
+        else:
+            db.add(Holding(book=order["book"], asset_address=addr, quantity=qty, label="demo"))
+    db.add(AuditLog(actor="allocation_engine", action=f"proposal.applied.{order['side']}",
+                    payload={"symbol": order["symbol"], "asset_address": addr,
+                             "quantity": round(qty, 8),
+                             "notional_usd": order["notional_usd"]}))
+
+
+@app.post("/api/proposals/{proposal_id}/approve")
+def approve_proposal(proposal_id: int):
+    """User approval: apply every order to the simulated portfolio."""
+    with SessionLocal() as db:
+        r = db.get(ProposalRow, proposal_id)
+        if r is None:
+            raise HTTPException(404, "proposal not found")
+        if r.status != "pending":
+            raise HTTPException(409, f"proposal already {r.status}")
+        orders = r.plan_payload.get("orders", [])
+        for o in orders:
+            _apply_order(db, o)
+        r.status = "approved"
+        r.decided_at = datetime.now(timezone.utc)
+        db.add(AuditLog(actor="user", action="proposal.approved",
+                        payload={"proposal_id": r.id, "orders": len(orders)}))
+        db.commit()
+        return {"id": r.id, "status": r.status, "applied_orders": len(orders)}
+
+
+@app.post("/api/proposals/{proposal_id}/reject")
+def reject_proposal(proposal_id: int):
+    with SessionLocal() as db:
+        r = db.get(ProposalRow, proposal_id)
+        if r is None:
+            raise HTTPException(404, "proposal not found")
+        if r.status != "pending":
+            raise HTTPException(409, f"proposal already {r.status}")
+        r.status = "rejected"
+        r.decided_at = datetime.now(timezone.utc)
+        db.add(AuditLog(actor="user", action="proposal.rejected", payload={"proposal_id": r.id}))
+        db.commit()
+        return {"id": r.id, "status": r.status}
 
 
 # ---------- Agent research (Phase 2) ----------

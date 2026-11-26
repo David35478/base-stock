@@ -58,6 +58,20 @@ class DecisionRow(Base):
     )
 
 
+class ProposalRow(Base):
+    __tablename__ = "rebalance_proposals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    drift_payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    plan_payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    cio_gate: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now()
+    )
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
 
