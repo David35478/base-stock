@@ -83,3 +83,40 @@ Evidence
 How to run
 - Postgres: `mlai-service start postgres` (db `afterhours`), migrate `cd api && alembic upgrade head`, seed `python3 -m app.seed`, API `python3 -m uvicorn app.main:app --port 8000`.
 - Web: `cd web && npm run dev` (port 3000; proxies /api to :8000).
+
+## 2026-11-26 — Phase 2: Six AI agents + structured research reports
+
+What changed
+- `api/app/agents/` — new agent layer:
+  - `state.py`: typed `ResearchState` / `AgentReport` / `SourceRef` (Pydantic; stance, confidence
+    0-1, data_quality enum validated).
+  - `data.py`: grounded `ResearchContext` — every dataset an agent may cite is loaded with its own
+    provenance (source system + fetched_at). Uncited data is structurally impossible.
+  - `agents.py`: six agents — Fundamentals, Technical, Liquidity, Valuation, Quant Risk, and an
+    independent Contrarian that challenges the other five. Metrics/stance computed deterministically;
+    unavailable data ⇒ data_quality="unavailable", stance="no_view", zero claims. Valuation refuses
+    to invent a NAV premium when no feed quote is loaded (metric stays null).
+  - `llm.py`: optional Anthropic/OpenAI narrative layer behind env keys; no key ⇒ deterministic mode.
+    LLM may rewrite prose only and only from provided metrics — hallucinated sources are dropped.
+  - `graph.py`: checkpointed state machine (LangGraph-equivalent): node order fixed, state persisted
+    to `agent_runs.state` after every node, resumable via `resume_run`; failures checkpoint too.
+- DB: `agent_runs` + `agent_reports` tables (migration `6f2a91c4d510`), append-only reports.
+- API: `GET /api/research/agents`, `POST /api/research/runs/{address}`, `GET /api/research/runs`,
+  `GET /api/research/runs/{id}`, `POST /api/research/runs/{id}/resume`. Address lookup is
+  case-insensitive (fixes 404 on lowercase checksummed addresses).
+- Web: `/research` (start a run by address + run history) and `/research/[runId]` (six report cards
+  with data-quality badges live/snapshot/stale/no-data, stance, confidence, metrics, cited sources
+  with dataset+address+source_system+age). Research added to main nav.
+- Tests: `api/tests/test_agents.py` — 8 tests covering state round-trip, validation rejections,
+  all six agents producing sourced reports, valuation never inventing NAV, checkpoint/resume, API.
+
+Evidence
+- pytest: 17 passed (9 pre-existing + 8 new). vitest: 5 passed. `npm run build`: passes.
+- Alembic upgraded head: `19abbc694721 -> 6f2a91c4d510`.
+- Live run on NVDAc (0xb2...08C): complete, 6/6 agents; e.g. Liquidity: pool depth $1,737,544,
+  ~57.9 bps impact on a $10k buy; Quant Risk flag: volume 18.9x pool liquidity.
+- Browser at 390px and 1280px: research list + run report render, badges show, zero console errors,
+  no overflow. Starting a run from the select is wired through the same POST endpoint verified by
+  pytest (headless keyboard on <select> can't drive it in the browser check; API test covers it).
+
+Next: Phase 3 — structured debate, Risk Manager portfolio checks, CIO evidence-weighted verdict.

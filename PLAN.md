@@ -61,9 +61,9 @@ reads and writes through them.
 
 ## Phase 2: Six AI agents and structured research reports
 Goal: user starts a research workflow on an asset; six agents produce typed reports.
-- [ ] Agent state machine (LangGraph-equivalent, checkpointed), typed outputs validated with Pydantic
-- [ ] Six agents incl. independent Contrarian; sources + timestamps stored, never fabricated
-- [ ] Research report page with data-quality badges
+- [x] Agent state machine (LangGraph-equivalent, checkpointed), typed outputs validated with Pydantic
+- [x] Six agents incl. independent Contrarian; sources + timestamps stored, never fabricated
+- [x] Research report page with data-quality badges
 
 ## Phase 3: Debate, risk, CIO decision
 - [ ] ≤3-round structured debate; Risk Manager portfolio-level checks; CIO evidence-weighted verdict

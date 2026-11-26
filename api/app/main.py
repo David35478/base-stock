@@ -7,6 +7,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
 from . import calc
+from .agents import graph as research_graph
+from .agents.data import load_context
+from .agents.state import NODES
 from .config import UNIVERSE_PATH
 from .db import Base, SessionLocal, engine
 from .models import Asset, AuditLog, Holding
@@ -154,3 +157,87 @@ def delete_holding(holding_id: int):
         db.delete(h)
         db.add(AuditLog(actor="user", action="holding.delete", payload={"id": holding_id}))
         db.commit()
+
+
+# ---------- Agent research (Phase 2) ----------
+
+
+@app.get("/api/research/agents")
+def list_agents():
+    return {
+        "agents": [
+            {"name": n, "description": _AGENT_DESCRIPTIONS[n]} for n in NODES
+        ]
+    }
+
+
+_AGENT_DESCRIPTIONS = {
+    "fundamentals": "Corporate/token identity from synced Coinbase metadata",
+    "technical": "DEX price, volume, turnover from the market snapshot",
+    "liquidity": "Pool depth and estimated slippage for a reference trade",
+    "valuation": "Price vs NAV availability; flags what cannot be computed",
+    "quant_risk": "Deterministic liquidity/flow risk flags",
+    "contrarian": "Independent challenge to the other agents' claims",
+}
+
+
+@app.post("/api/research/runs/{address}", status_code=201)
+def start_research_run(address: str):
+    with SessionLocal() as db:
+        ctx = load_context(db, address) or load_context(db, address.lower())
+        if ctx is None:
+            raise HTTPException(404, "asset not found; sync assets first")
+        try:
+            state = research_graph.start_run(db, ctx.address)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        return {
+            "run_id": state.run_id,
+            "asset_address": state.asset_address,
+            "symbol": state.symbol,
+            "status": state.status,
+            "completed_nodes": state.completed_nodes,
+            "reports": [r.model_dump(mode="json") for r in state.reports.values()],
+            "error": state.error,
+        }
+
+
+@app.get("/api/research/runs")
+def list_research_runs():
+    with SessionLocal() as db:
+        pairs = research_graph.list_runs(db)
+        return [
+            {
+                "run_id": run.id,
+                "symbol": run.symbol,
+                "asset_address": run.asset_address,
+                "status": run.status,
+                "updated_at": run.updated_at,
+                "agents_done": len(state.get("reports", {})),
+            }
+            for run, state in pairs
+        ]
+
+
+@app.get("/api/research/runs/{run_id}")
+def get_research_run(run_id: int):
+    with SessionLocal() as db:
+        out = research_graph.get_run(db, run_id)
+        if out is None:
+            raise HTTPException(404, "run not found")
+        return out
+
+
+@app.post("/api/research/runs/{run_id}/resume")
+def resume_research_run(run_id: int):
+    with SessionLocal() as db:
+        try:
+            state = research_graph.resume_run(db, run_id)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        return {
+            "run_id": state.run_id,
+            "status": state.status,
+            "completed_nodes": state.completed_nodes,
+            "error": state.error,
+        }
