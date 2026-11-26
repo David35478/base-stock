@@ -25,8 +25,7 @@ def _tables():
 def nvdac_address():
     with SessionLocal() as db:
         a = db.scalars(select(Asset).where(Asset.symbol == "NVDAc")).first()
-        if a is None:
-            pytest.skip("assets not synced; run /api/assets once")
+        assert a is not None, "assets not synced; run /api/assets once"
         return a.contract_address
 
 
@@ -76,7 +75,16 @@ def test_six_agents_all_run_with_sources(nvdac_address):
 def test_unavailable_data_never_claims_view():
     with SessionLocal() as db:
         ctx = load_context(db, "0xdoesnotexist")
-        assert ctx is None
+        assert ctx is None or all(
+            ds.quality == "unavailable" for ds in ctx.datasets.values()
+        )
+        if ctx is not None:
+            for name in ("technical", "liquidity", "valuation", "quant_risk"):
+                rep = agent_mod.run_node(name, ctx, {})
+                assert rep.stance == "no_view"
+                assert rep.data_quality == "unavailable"
+                assert rep.confidence == 0.0
+                assert rep.sources == []
 
 
 def test_valuation_never_invents_nav(nvdac_address):
