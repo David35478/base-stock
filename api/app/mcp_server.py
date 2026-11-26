@@ -1,0 +1,183 @@
+"""MCP server exposing the Portfolio Manager API as tools for LLM apps.
+
+Run with stdio transport (Claude Desktop, Claude Code, any MCP client):
+
+    cd api && python3 -m app.mcp_server
+
+Run with streamable HTTP (ChatGPT Actions-style remote connectors):
+
+    cd api && python3 -m app.mcp_server --http --port 8001
+
+Tools call the FastAPI app in-process (ASGI), so the same DB, agents,
+deterministic calculators and audit log apply. Read-only market data is
+served from the synced Coinbase tokenized-stocks data; the portfolio is a
+clearly labeled SIMULATED demo book. No real trading, no custody, no keys.
+"""
+
+import argparse
+import json
+
+import httpx
+from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+
+from .main import app as fastapi_app
+
+mcp = MCPServer(
+    name="portfolio-manager",
+    title="Portfolio Manager",
+    description=(
+        "Multi-agent investment research team for Coinbase tokenized stocks "
+        "(B20) on Base: six research agents, bull/bear debate, Risk Manager, "
+        "CIO verdict, deterministic allocation and approval-gated rebalancing "
+        "proposals on a SIMULATED portfolio. Reference prices are not "
+        "executable market prices. No real trade execution."
+    ),
+    version="0.1.0",
+    instructions=(
+        "Workflow: search_markets to find an asset by ticker -> run_research "
+        "to run all six agents, the debate, risk checks and the CIO decision "
+        "-> get_decision for the verdict. Use get_portfolio / get_drift / "
+        "get_allocation_plan to inspect the simulated book. create_proposal "
+        "generates a pending rebalance proposal; approve_proposal applies it "
+        "to the simulated portfolio — always confirm with the human user "
+        "before approving."
+    ),
+)
+
+_ro = ToolAnnotations(readOnlyHint=True)
+_rw = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+
+
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fastapi_app), base_url="http://internal"
+    )
+
+
+async def _call(method: str, path: str, **kw) -> str:
+    async with _client() as c:
+        r = await c.request(method, path, **kw)
+        try:
+            body = r.json()
+        except Exception:
+            body = r.text
+        return json.dumps({"status": r.status_code, "body": body}, default=str)
+
+
+@mcp.tool(annotations=_ro, description="API + database health, agent run reliability stats.")
+async def health() -> str:
+    return await _call("GET", "/api/health")
+
+
+@mcp.tool(annotations=_ro, description="Search tokenized stocks by ticker or name. Returns symbol, name, contract address (always identify assets by contract address, never ticker alone).")
+async def search_markets(search: str = "") -> str:
+    return await _call("GET", "/api/assets", params={"search": search})
+
+
+@mcp.tool(annotations=_ro, description="Asset detail by contract address: metadata, rights, risk disclosures and reference-price source.")
+async def get_asset(address: str) -> str:
+    return await _call("GET", f"/api/assets/{address}")
+
+
+@mcp.tool(annotations=_ro, description="The SIMULATED demo portfolio: holdings per book (strategic/tactical/cash), reference prices and price sources.")
+async def get_portfolio() -> str:
+    return await _call("GET", "/api/portfolio")
+
+
+@mcp.tool(annotations=_ro, description="Current allocation drift vs the target policy (5% band).")
+async def get_drift() -> str:
+    return await _call("GET", "/api/allocation/drift")
+
+
+@mcp.tool(annotations=_ro, description="Deterministic trade plan from the allocation engine: sells overweights, buys underweights, reports skips — no LLM arithmetic.")
+async def get_allocation_plan() -> str:
+    return await _call("GET", "/api/allocation/plan")
+
+
+@mcp.tool(annotations=_ro, description="List all rebalance proposals and their status (pending/approved/rejected).")
+async def list_proposals() -> str:
+    return await _call("GET", "/api/proposals")
+
+
+@mcp.tool(annotations=_ro, description="One rebalance proposal: full plan with orders, costs, post-rebalance allocation and risk impact.")
+async def get_proposal(proposal_id: int) -> str:
+    return await _call("GET", f"/api/proposals/{proposal_id}")
+
+
+@mcp.tool(annotations=_rw, description="Add a holding to the SIMULATED portfolio. book: strategic, tactical or cash (cash holdings are USDC, asset_address must be null).")
+async def add_holding(book: str, quantity: float, asset_address: str | None = None) -> str:
+    return await _call(
+        "POST", "/api/portfolio/holdings",
+        json={"book": book, "quantity": quantity, "asset_address": asset_address},
+    )
+
+
+@mcp.tool(annotations=_rw, description="Remove a holding from the SIMULATED portfolio by its holding id.")
+async def remove_holding(holding_id: int) -> str:
+    return await _call("DELETE", f"/api/portfolio/holdings/{holding_id}")
+
+
+@mcp.tool(annotations=_rw, description="Generate a PENDING rebalance proposal from current drift and the deterministic trade plan. Nothing is applied until approved.")
+async def create_proposal() -> str:
+    return await _call("POST", "/api/proposals")
+
+
+@mcp.tool(annotations=_rw, description="Get the user's explicit approval first, then apply every order in the proposal to the SIMULATED portfolio. Never approve without a human confirmation in this conversation.")
+async def approve_proposal(proposal_id: int) -> str:
+    return await _call("POST", f"/api/proposals/{proposal_id}/approve")
+
+
+@mcp.tool(annotations=_rw, description="Reject a pending rebalance proposal.")
+async def reject_proposal(proposal_id: int) -> str:
+    return await _call("POST", f"/api/proposals/{proposal_id}/reject")
+
+
+@mcp.tool(annotations=_rw, description="Run the full research workflow on an asset (by contract address): six agents, contrarian debate, risk checks, CIO decision. Returns the run id.")
+async def run_research(address: str) -> str:
+    return await _call("POST", f"/api/research/runs/{address}")
+
+
+@mcp.tool(annotations=_ro, description="List research runs with status and how many agent reports completed.")
+async def list_research_runs() -> str:
+    return await _call("GET", "/api/research/runs")
+
+
+@mcp.tool(annotations=_ro, description="Full research run: every agent report with stance, confidence, data quality and sources, debate rounds, risk checks.")
+async def get_research_run(run_id: int) -> str:
+    return await _call("GET", f"/api/research/runs/{run_id}")
+
+
+@mcp.tool(annotations=_ro, description="CIO decision for a run: verdict, action, score, confidence, rationale, risk blockers.")
+async def get_decision(run_id: int) -> str:
+    return await _call("GET", f"/api/research/runs/{run_id}/decision")
+
+
+@mcp.tool(annotations=_ro, description="Recent CIO decisions across all runs.")
+async def list_decisions() -> str:
+    return await _call("GET", "/api/decisions")
+
+
+@mcp.tool(annotations=_ro, description="Unified append-only audit trail: decisions, proposals, approvals, audit events — newest first.")
+async def get_history(limit: int = 100) -> str:
+    return await _call("GET", "/api/history", params={"limit": limit})
+
+
+@mcp.tool(annotations=_ro, description="Per-agent evaluation stats: report counts, stance distribution, average confidence, live-vs-snapshot data mix.")
+async def get_agent_activity() -> str:
+    return await _call("GET", "/api/agents/activity")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Portfolio Manager MCP server")
+    ap.add_argument("--http", action="store_true", help="streamable HTTP instead of stdio")
+    ap.add_argument("--port", type=int, default=8001)
+    args = ap.parse_args()
+    if args.http:
+        mcp.run(transport="streamable-http", port=args.port)
+    else:
+        mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
