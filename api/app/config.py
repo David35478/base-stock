@@ -11,9 +11,8 @@ if DATABASE_URL.startswith(("postgresql://", "postgres://")):
 COINBASE_API_BASE = "https://api.coinbase.com/v1"
 COINBASE_API_KEY = os.environ.get("COINBASE_API_KEY")
 ASSETS_STALE_SECONDS = 15 * 60
-SNAPSHOT_PATH = os.path.join(
-    os.path.dirname(__file__), "..", "..", "discovery", "tokens.json"
+DISCOVERY_DIR = os.environ.get("DISCOVERY_DIR") or os.path.join(
+    os.path.dirname(__file__), "..", "..", "discovery"
 )
-UNIVERSE_PATH = os.path.join(
-    os.path.dirname(__file__), "..", "..", "discovery", "universe-data.json"
-)
+SNAPSHOT_PATH = os.path.join(DISCOVERY_DIR, "tokens.json")
+UNIVERSE_PATH = os.path.join(DISCOVERY_DIR, "universe-data.json")

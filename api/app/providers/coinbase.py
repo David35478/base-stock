@@ -26,7 +26,7 @@ class CoinbaseProvider:
         page_token: str | None = None
         with httpx.Client(timeout=30, headers=self._headers()) as client:
             while True:
-                params = {"limit": 200}
+                params = {"page_size": 500}
                 if page_token:
                     # The API ignores `next_page_token=`; the cursor param is `page_token`.
                     params["page_token"] = page_token

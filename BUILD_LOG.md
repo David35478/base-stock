@@ -251,3 +251,25 @@ Evidence
 - Fresh DB with a plain `postgresql://` URL: `alembic upgrade head` ran all 7 migrations; `/api/health` → `{"status":"ok","database":true}`; wallet-mode approve without a verified wallet → 409 with a clear message; `/api/proposals/{id}/execution` → 200.
 - The new migration also repairs a DB sitting at the old head `b5e8d2f4a9c1`.
 - `cd web && npm run build`: compiled successfully.
+
+## 2026-11-27 — Fix Railway 500s: discovery snapshot missing from the image
+
+What changed
+- `Dockerfile` — also `COPY discovery/ /app/discovery/` and set `ENV DISCOVERY_DIR=/app/discovery`.
+- `api/app/config.py` — `DISCOVERY_DIR` env override; `SNAPSHOT_PATH` / `UNIVERSE_PATH` derive from it
+  (still defaults to `<repo>/discovery` for local runs).
+- `api/app/providers/coinbase.py` — paginate with `page_size=500` per the Coinbase tokenized-stocks
+  API reference (`limit` is not a documented parameter and is ignored).
+
+Why
+- The image only copied `api/`, so `SNAPSHOT_PATH` (`../../discovery/tokens.json` from `/app/app`)
+  resolved to `/discovery/tokens.json`, which does not exist. With the Coinbase API unreachable
+  (or rate-limited) the labeled fallback raised `FileNotFoundError` → `GET /api/assets` 500 on
+  Railway, and `reference_prices` returned `{}` so every holding was unpriced.
+
+Evidence
+- Container layout reproduced locally (`api/` only, uvicorn as in the CMD): `/api/assets?refresh=true`
+  → 500 + traceback; `/api/portfolio` → all holdings `reference_price: null`.
+- After the fix, same layout with `DISCOVERY_DIR` set: `/api/assets?refresh=true` → 200, 415 assets;
+  `/api/portfolio` → `total_value_usd 69.02`, `unpriced_positions 0` (NVDAc 147.55, USDC 1.0), no tracebacks.
+- `python3 -m pytest -q` in `api/`: 48 passed.
