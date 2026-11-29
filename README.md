@@ -13,9 +13,12 @@ or any MCP client can use it. Full instructions and the workflow live in
 
 **Open to every user.** One deployment serves everyone: the server is
 `https://base-stock-production.up.railway.app/mcp`, research tools work with
-no key, and each user creates a private book by calling `register_key` (or
-`POST /api/keys`) and reconnecting with `Authorization: Bearer bsk_...`.
-No shared secret, no operator involvement.
+no key, and each user's portfolio is keyed to the Base wallet address they
+already connected in their own LLM — the model passes it as the `wallet`
+argument on every portfolio tool, so nothing needs signing up for. A personal
+key (`register_key` / `POST /api/keys`, then `Authorization: Bearer bsk_...`)
+remains available and owns its own separate book. No shared secret, no
+operator involvement.
 
 Stdio (Claude Desktop / Claude Code), from the `api/` directory:
 
@@ -51,6 +54,16 @@ Two ways to trade, both with the user's own keys:
 
 - **Manual (recommended):** each user connects their own wallet with
   **Coinbase Wallet MCP** in their LLM client and signs every swap there.
+  Trading goes `buy_stock` / `sell_stock` / `rebalance` → the response's
+  `swaps` list (exact `wallet_address`, `from_token`, `to_token`,
+  `from_amount` base units, `network: base`) → the wallet MCP `swap` tool
+  once per leg → `record_execution` with each leg's status and tx hash.
+  REST equivalents: `POST /api/wallet/trade`, `POST /api/wallet/rebalance`,
+  `POST /api/proposals/{id}/execution/prepare`,
+  `POST /api/proposals/{id}/execution/record`
+  (`api/app/trading.py`: sizes from the reference price, caps sells at the
+  synced position and buys at the synced USDC, and never edits the book —
+  the chain does, via `sync_wallet`).
 - **Server wallet mode (optional):** if the host sets `WALLET_MCP_URL`,
   approving a proposal with `mode: "wallet"` routes real USDC swaps through
   Coinbase Wallet MCP — the user's wallet still signs; a failed leg stops

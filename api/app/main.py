@@ -9,16 +9,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
-from . import allocation, auth, autopilot, calc, config, execution, portfolio, schema, wallet
+from . import (allocation, auth, autopilot, calc, config, execution, portfolio,
+               schema, trading, wallet)
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
 from .db import Base, SessionLocal, engine
 from .models import (AgentReportRow, AgentRun, ApiKey, Asset, AuditLog, DecisionRow,
                      ExecutionLeg, Holding, ProposalRow, WalletAccount)
-from .schemas import (AssetOut, AutopilotIn, HoldingIn, HoldingOut, KeyIn,
-                      PortfolioOut, ProposalApproveIn, WalletConnectIn,
-                      WalletStatusOut)
+from .schemas import (AssetOut, AutopilotIn, ExecutionRecordIn, HoldingIn,
+                      HoldingOut, KeyIn, PortfolioOut, ProposalApproveIn,
+                      RebalanceIn, TradeIn, WalletConnectIn, WalletStatusOut)
 from .sync import assets_are_stale, sync_assets
 
 logging.basicConfig(level=logging.INFO)
@@ -69,18 +70,19 @@ def _oid() -> int:
     if owner_id < 0:
         raise HTTPException(
             401,
-            "personal API key required for portfolio tools: call register_key to "
-            "get your own key, then reconnect to /mcp with "
-            "Authorization: Bearer <key>",
+            "tell the agent your Base wallet address (0x…) so it can scope the "
+            "portfolio to your own book, or connect with a personal key from "
+            "register_key",
         )
     return owner_id
 
 
 @app.middleware("http")
 async def user_key_middleware(request, call_next):
-    """Turn a personal API key into an owner and scope the whole request to it.
+    """Turn a personal API key or a Base wallet address into an owner, and scope
+    the whole request to it.
 
-    `/mcp` without a key stays reachable for read-only research. `MCP_AUTH_TOKEN`,
+    `/mcp` without either stays reachable for read-only research. `MCP_AUTH_TOKEN`,
     when still configured, keeps working as the shared demo key for old clients.
     """
     path = request.url.path.rstrip("/")
@@ -91,6 +93,7 @@ async def user_key_middleware(request, call_next):
 
     owner_id = auth.ANONYMOUS if is_mcp else auth.LEGACY_DEMO
     raw_key = ""
+    wallet_addr = ""
     if not raw and request.headers.get("x-anonymous") == "1":
         # In-process MCP calls run on the session manager's own task, so the
         # request context does not survive: the tool client states identity
@@ -112,9 +115,24 @@ async def user_key_middleware(request, call_next):
                 )
             owner_id = row.id
             raw_key = raw
+    elif request.headers.get("x-anonymous") != "1":
+        # No key: the Base wallet address the user already connected in their
+        # own LLM selects their own private book (one address, one book).
+        supplied_addr = (request.headers.get("x-wallet-address", "").strip()
+                         or request.query_params.get("wallet", "").strip())
+        wallet_addr = auth.normalize_address(supplied_addr) or ""
+        if supplied_addr and not wallet_addr:
+            return JSONResponse(
+                {"detail": "X-Wallet-Address / wallet must be a 0x… Base address"},
+                status_code=400,
+            )
+        if wallet_addr:
+            with SessionLocal() as db:
+                owner_id = auth.wallet_owner(db, wallet_addr)
 
     ctx_owner = auth.current_owner.set(owner_id)
     ctx_key = auth.current_key.set(raw_key)
+    ctx_wallet = auth.current_wallet.set(wallet_addr)
     ctx_ip = auth.current_client_ip.set(
         request.client.host if request.client else "")
     try:
@@ -122,6 +140,7 @@ async def user_key_middleware(request, call_next):
     finally:
         auth.current_owner.reset(ctx_owner)
         auth.current_key.reset(ctx_key)
+        auth.current_wallet.reset(ctx_wallet)
         auth.current_client_ip.reset(ctx_ip)
 
 
@@ -201,7 +220,9 @@ def get_portfolio():
             )
             for h, p in pairs
         ]
-        return PortfolioOut(label="SIMULATED / DEMO", holdings=holdings, **{
+        personal = _oid() >= 1
+        return PortfolioOut(label="SIMULATED" if personal else "SIMULATED / DEMO",
+                            holdings=holdings, **{
             k: summary[k] for k in ("total_value_usd", "unpriced_positions", "allocation_usd", "weights")
         })
 
@@ -678,11 +699,18 @@ def whoami():
     owner_id = auth.owner()
     if owner_id < 1:
         return {"personal_key": False, "owner_id": owner_id,
-                "note": ("anonymous MCP caller: research only"
+                "note": ("anonymous MCP caller: research only — tell the agent "
+                         "your Base wallet address to use your own book"
                          if owner_id < 0 else
-                         "no key on this request: the legacy shared demo book, not a personal book")}
+                         "no key or wallet on this request: the legacy shared "
+                         "demo book, not a personal book")}
     with SessionLocal() as db:
         row = db.get(ApiKey, owner_id)
+    if row.wallet_address:
+        return {"personal_key": False, "wallet": row.wallet_address,
+                "owner_id": owner_id, "created_at": row.created_at,
+                "last_used_at": row.last_used_at,
+                "note": "book scoped to this Base wallet address"}
     return {"personal_key": True, "owner_id": owner_id, "prefix": row.prefix,
             "label": row.label, "created_at": row.created_at,
             "last_used_at": row.last_used_at}
@@ -696,6 +724,12 @@ def revoke_my_key():
         raise HTTPException(409, "no personal key on this request: nothing to revoke")
     with SessionLocal() as db:
         row = db.get(ApiKey, owner_id)
+        if row is not None and row.wallet_address:
+            raise HTTPException(
+                409,
+                "this book is keyed to the Base wallet address; there is no "
+                "key to revoke",
+            )
         if row is not None:
             row.revoked = True
             db.commit()
@@ -786,20 +820,86 @@ def wallet_autopilot(body: AutopilotIn):
         db.commit()
         return _wallet_status(db)
 
+# ---------- Buy, sell and rebalance on the user's own wallet ---------------
+# The wallet address identifies the book (X-Wallet-Address header); the user's
+# own wallet MCP in their LLM signs every swap, so these endpoints size the
+# order, prepare the exact swaps and record what the wallet reported.
+
+def _wallet_address(fallback: str | None = None) -> str:
+    return (auth.current_wallet.get() or fallback or "").strip().lower()
+
+
+@app.post("/api/wallet/trade", status_code=201)
+def wallet_trade(body: TradeIn):
+    """Size one buy or sell, file a pending proposal and prepare the exact
+    swaps the user's wallet signs. Nothing moves on this call."""
+    owner_id = _oid()
+    address = _wallet_address()
+    with SessionLocal() as db:
+        sync_note = trading.try_sync(db, owner_id, address)
+        try:
+            out = trading.trade(db, owner_id, body.side,
+                                body.symbol or body.asset_address or "", address,
+                                body.notional_usd, body.quantity, body.book)
+        except trading.TradeError as e:
+            raise HTTPException(400, str(e))
+    return {**out, "balance_sync": sync_note}
+
+
+@app.post("/api/wallet/rebalance", status_code=201)
+def wallet_rebalance(body: RebalanceIn | None = None):
+    """One rebalancing pass: refresh balances, plan from drift, file a pending
+    proposal and prepare every swap leg for the user's wallet."""
+    owner_id = _oid()
+    address = _wallet_address(body.wallet if body else None)
+    with SessionLocal() as db:
+        sync_note = trading.try_sync(db, owner_id, address)
+        try:
+            out = trading.rebalance(db, owner_id, address)
+        except trading.TradeError as e:
+            raise HTTPException(400, str(e))
+    return {**out, "balance_sync": sync_note}
+
+
+@app.post("/api/proposals/{proposal_id}/execution/prepare")
+def proposal_execution_prepare(proposal_id: int):
+    """Create (once) the pending swap legs and return the exact wallet MCP
+    `swap` arguments: wallet_address, from_token, to_token, from_amount, base."""
+    address = _wallet_address()
+    with SessionLocal() as db:
+        r = _get_proposal(db, proposal_id)
+        if r.status in ("rejected", "executed"):
+            raise HTTPException(409, f"proposal already {r.status}")
+        try:
+            legs = trading.prepare(db, r, address)
+        except trading.TradeError as e:
+            raise HTTPException(400, str(e))
+        return {"proposal_id": r.id, "status": r.status,
+                "swaps": trading.swaps(legs, address),
+                "next": ("call your wallet MCP swap tool once per item in swaps "
+                         "(network base), then POST the result to "
+                         f"/api/proposals/{r.id}/execution/record")}
+
+
+@app.post("/api/proposals/{proposal_id}/execution/record")
+def proposal_execution_record(proposal_id: int, body: ExecutionRecordIn):
+    """Write back what the wallet reported: {leg_id, status, tx_hash} per leg."""
+    address = _wallet_address()
+    with SessionLocal() as db:
+        r = _get_proposal(db, proposal_id)
+        if r.status == "rejected":
+            raise HTTPException(409, "proposal rejected")
+        try:
+            return trading.record(db, r, body.results, address)
+        except trading.TradeError as e:
+            raise HTTPException(400, str(e))
+
+
 # ---------- MCP over streamable HTTP ---------------------------------------
 # Mounted in the same process and port as the REST API, so a hosted API serves
 # the tools over HTTPS at /mcp for any remote MCP client. The bearer middleware
 # above guards this path; the tools themselves run against this same app with
 # the same database, agents and audit log.
-from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
-from starlette.routing import Route  # noqa: E402
-
-from .mcp_server import mcp as mcp_server  # noqa: E402
-
-_allowed_hosts = [
-    h.strip() for h in config.MCP_ALLOWED_HOSTS.split(",") if h.strip()
-]
-
 
 class _PathToMCPApp:
     """Serve the MCP app on exactly `/mcp` (and `/mcp/`) without a 307.
@@ -817,14 +917,31 @@ class _PathToMCPApp:
         await self.inner(scope, receive, send)
 
 
-_mcp_asgi = _PathToMCPApp(
-    mcp_server.streamable_http_app(
-        streamable_http_path="/",
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=bool(_allowed_hosts),
-            allowed_hosts=_allowed_hosts,
-        ),
+def _mount_mcp() -> None:
+    """Attach the MCP app to the API's routes.
+
+    Imported here rather than at module level: mcp_server calls back into this
+    module's `app`, so the import stays inside the function that mounts it.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+    from starlette.routing import Route
+
+    from .mcp_server import mcp as mcp_server
+
+    allowed_hosts = [
+        h.strip() for h in config.MCP_ALLOWED_HOSTS.split(",") if h.strip()
+    ]
+    mcp_asgi = _PathToMCPApp(
+        mcp_server.streamable_http_app(
+            streamable_http_path="/",
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=bool(allowed_hosts),
+                allowed_hosts=allowed_hosts,
+            ),
+        )
     )
-)
-app.router.routes.append(Route(MCP_MOUNT_PATH, endpoint=_mcp_asgi))
-app.router.routes.append(Route(MCP_MOUNT_PATH + "/", endpoint=_mcp_asgi))
+    app.router.routes.append(Route(MCP_MOUNT_PATH, endpoint=mcp_asgi))
+    app.router.routes.append(Route(MCP_MOUNT_PATH + "/", endpoint=mcp_asgi))
+
+
+_mount_mcp()

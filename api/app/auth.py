@@ -8,7 +8,9 @@ seeing or touching each other's book.
 Owners are plain integers:
 
 * ``id > 0``  a row in ``api_keys``, created by ``POST /api/keys`` or the MCP
-  ``register_key`` tool;
+  ``register_key`` tool, or on first use by the Base wallet address the user
+  sent (``X-Wallet-Address`` header / ``wallet`` query parameter / MCP tool
+  argument) — a wallet-scoped row stores that address in ``wallet_address``;
 * ``0``       the legacy shared demo book (no key, e.g. local REST use);
 * ``-1``      an anonymous MCP caller: public research tools only.
 """
@@ -29,12 +31,52 @@ KEY_NAMESPACE = "bsk_"
 
 current_owner: ContextVar[int] = ContextVar("current_owner", default=LEGACY_DEMO)
 current_key: ContextVar[str] = ContextVar("current_key", default="")
+current_wallet: ContextVar[str] = ContextVar("current_wallet", default="")
 current_client_ip: ContextVar[str] = ContextVar("current_client_ip", default="")
 
 
 def owner() -> int:
     """The owner for the request in flight."""
     return current_owner.get()
+
+
+def normalize_address(raw: str) -> str | None:
+    """A Base address as lowercase `0x…`, or None if it is not one."""
+    raw = (raw or "").strip()
+    if len(raw) != 42 or not raw.lower().startswith("0x"):
+        return None
+    try:
+        int(raw[2:], 16)
+    except ValueError:
+        return None
+    return raw.lower()
+
+
+def wallet_owner(db: Session, address: str) -> int:
+    """Owner id of the book keyed to a wallet address, created on first use.
+
+    This is how someone who already connected their wallet in their own LLM
+    (Base wallet MCP) identifies themselves: the address alone selects their
+    own private book, with no key to copy.
+    """
+    addr = normalize_address(address)
+    if addr is None:
+        raise ValueError("not a valid 0x address")
+    key_hash = hash_key(f"wallet:{addr}")
+    row = db.query(ApiKey).filter(ApiKey.key_hash == key_hash).one_or_none()
+    if row is None:
+        row = ApiKey(key_hash=key_hash, prefix=f"wallet:{addr[2:10]}",
+                     label=addr, wallet_address=addr)
+        db.add(row)
+        try:
+            db.commit()
+        except Exception:  # a concurrent first call created it: reuse that row
+            db.rollback()
+            row = (db.query(ApiKey)
+                   .filter(ApiKey.wallet_address == addr).one())
+        else:
+            db.refresh(row)
+    return row.id
 
 
 def hash_key(raw: str) -> str:

@@ -106,3 +106,44 @@ def test_revoked_key_is_rejected(keys):
     assert client.delete("/api/keys/me", headers=_h(a["api_key"])).status_code == 204
     assert client.get("/api/portfolio", headers=_h(a["api_key"])).status_code == 401
     assert client.get("/api/keys/me", headers=_h(a["api_key"])).status_code == 401
+
+
+WALLET_A = "0x11111111111111111111111111111111111111a1"
+WALLET_B = "0x22222222222222222222222222222222222222b2"
+
+
+def test_wallet_address_is_the_users_own_book(keys):
+    """A user who connected their wallet in their own LLM is identified by that
+    address alone: no key, one private book per address, stable across calls
+    and across the header / query-parameter forms."""
+    client, _, _ = keys
+    a = {"X-Wallet-Address": WALLET_A}
+    b = {"X-Wallet-Address": WALLET_B.upper().replace("0X", "0x")}
+
+    assert client.get("/api/portfolio", headers=a).status_code == 404  # fresh book
+    created = client.post("/api/portfolio/holdings",
+                          json={"book": "cash", "quantity": 750}, headers=a)
+    assert created.status_code == 201
+    alice = client.get("/api/portfolio", headers=a)
+    assert alice.status_code == 200
+    assert [h["quantity"] for h in alice.json()["holdings"]] == [750]
+
+    # same address either way = same book; a different address is someone else
+    assert client.get("/api/portfolio", params={"wallet": WALLET_A}).status_code == 200
+    assert client.get("/api/portfolio", headers=b).status_code == 404
+
+    me = client.get("/api/keys/me", headers=a).json()
+    assert me["personal_key"] is False
+    assert me["wallet"] == WALLET_A and me["owner_id"] > 0
+    assert "api_key" not in me
+
+    # a wallet-keyed book has no key to revoke
+    assert client.delete("/api/keys/me", headers=a).status_code == 409
+    # and it is not the shared demo book
+    demo = client.get("/api/portfolio")
+    assert demo.status_code in (200, 404)
+    if demo.status_code == 200:
+        assert all(h["quantity"] != 750 for h in demo.json()["holdings"])
+
+    assert client.get("/api/portfolio",
+                      headers={"X-Wallet-Address": "0xnothex"}).status_code == 400

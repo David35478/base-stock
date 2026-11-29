@@ -29,7 +29,13 @@ class Asset(Base):
 
 
 class ApiKey(Base):
-    """One personal key per user; its id is the owner id of that user's book."""
+    """One book per user; its id is the owner id of that user's book.
+
+    A user joins either with a personal key (`POST /api/keys`) or with the Base
+    wallet address they already connected in their own LLM: a wallet-scoped row
+    stores that address in `wallet_address` and a deterministic key hash, so the
+    same wallet always resolves to the same book and needs no key at all.
+    """
 
     __tablename__ = "api_keys"
 
@@ -37,6 +43,8 @@ class ApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     prefix: Mapped[str] = mapped_column(String(16))
     label: Mapped[str] = mapped_column(String(64), default="")
+    wallet_address: Mapped[str | None] = mapped_column(String(64), nullable=True,
+                                                       unique=True, index=True)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -82,16 +82,21 @@ def test_verify_signature_roundtrip():
 
 
 def _seed_asset_and_prices(db):
+    """Pick a universe asset that actually has a snapshot price: prices come
+    only from the discovery snapshot (keyed by contract address), so an
+    arbitrary first asset can be unpriced and drift nothing."""
     from app import portfolio
-    asset = db.query(Asset).first()
+    rows = [r for r in (portfolio.universe_rows() or []) if r.get("dex_price")]
+    assert rows, "discovery snapshot has no priced asset to seed"
+    snap = rows[0]
+    asset = (db.query(Asset)
+               .filter(Asset.contract_address.ilike(snap["address"])).one_or_none())
     if asset is None:
-        asset = Asset(symbol="NVDAc", name="NVIDIA (tokenized)", decimals=18,
-                      contract_address="0x" + "11" * 20)
+        asset = Asset(symbol=snap["ticker"], name=snap["ticker"],
+                      decimals=snap["decimals"], contract_address=snap["address"])
         db.add(asset)
         db.commit()
         db.refresh(asset)
-    prices, source, stamp = portfolio.reference_prices()
-    prices[asset.symbol] = 100.0
     return asset
 
 

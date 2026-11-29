@@ -127,10 +127,15 @@ def plan(positions: list[calc.Position], universe_rows: list[dict] | None) -> di
     sells: list[Order] = []
     buys: list[Order] = []
     skipped: list[dict] = []
+    cash_usd = summary["allocation_usd"].get("cash", 0.0)
     prices: dict[str, tuple[str | None, float]] = {}
     for p in positions:
         if p.book != "cash" and p.reference_price is not None and p.symbol:
             prices[p.symbol] = (p.asset_address, p.reference_price)
+    # A target with no holding has no position to take a price from; without a
+    # fallback it could never be bought, so a drifted-empty sleeve would stay
+    # empty forever. Labeled snapshot prices cover exactly that case.
+    snapshot = {r["ticker"]: r for r in universe.values() if r.get("ticker")}
 
     for row in drift(positions):
         if row["note"] and "off-policy" in row["note"]:
@@ -139,7 +144,12 @@ def plan(positions: list[calc.Position], universe_rows: list[dict] | None) -> di
             continue
         if not row["drifted"]:
             continue
-        gap_usd = (row["gap"] or 0.0) * summary["allocation_usd"][row["book"]]
+        book_value = summary["allocation_usd"][row["book"]]
+        # An empty sleeve has no value of its own — size a drifted-empty book
+        # against the cash that funds it, or a wallet holding only USDC could
+        # never enter the policy allocation.
+        basis = book_value if book_value > 0 else cash_usd
+        gap_usd = (row["gap"] or 0.0) * basis
         if abs(gap_usd) < MIN_ORDER_USD:
             skipped.append({
                 "symbol": row["symbol"], "gap_usd": round(gap_usd, 2),
@@ -148,6 +158,10 @@ def plan(positions: list[calc.Position], universe_rows: list[dict] | None) -> di
             continue
         sym = row["symbol"]
         price_info = prices.get(sym)
+        if price_info is None:
+            snap = snapshot.get(sym)
+            if snap and snap.get("dex_price"):
+                price_info = (snap["address"], float(snap["dex_price"]))
         if price_info is None or price_info[1] <= 0:
             continue
         address, price = price_info
@@ -165,6 +179,30 @@ def plan(positions: list[calc.Position], universe_rows: list[dict] | None) -> di
 
     sells.sort(key=lambda o: (-o.notional_usd, o.symbol or ""))
     buys.sort(key=lambda o: (-o.notional_usd, o.symbol or ""))
+
+    # The cash book funds the buys: sells settle into USDC, buys spend it.
+    # Never plan to spend cash the wallet does not have.
+    budget = cash_usd + sum(o.notional_usd for o in sells)
+    funded: list[Order] = []
+    for o in buys:
+        if budget < MIN_ORDER_USD:
+            skipped.append({
+                "symbol": o.symbol, "gap_usd": round(o.notional_usd, 2),
+                "reason": "not enough cash to fund this buy",
+            })
+            continue
+        if o.notional_usd > budget:
+            trimmed = budget
+            o = Order(
+                book=o.book, symbol=o.symbol, asset_address=o.asset_address,
+                side=o.side, quantity=trimmed / (o.notional_usd / o.quantity),
+                notional_usd=trimmed, est_impact_bps=o.est_impact_bps,
+                reason=o.reason + " (trimmed to available cash)",
+            )
+        funded.append(o)
+        budget -= o.notional_usd
+    buys = funded
+
     orders = (sells + buys)[:MAX_ORDERS]
 
     net = round(sum(o.notional_usd for o in sells) - sum(o.notional_usd for o in buys), 2)

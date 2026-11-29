@@ -106,6 +106,43 @@ class ProposalApproveIn(BaseModel):
         return v
 
 
+class TradeIn(BaseModel):
+    """A buy or sell on the user's connected wallet. An order is sized in
+    dollars (`notional_usd`) or, for a sell, in token quantity."""
+    side: str
+    symbol: str | None = None
+    asset_address: str | None = None
+    notional_usd: float | None = None
+    quantity: float | None = None
+    book: str = "strategic"
+
+    @field_validator("side")
+    @classmethod
+    def _side(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if v not in ("buy", "sell"):
+            raise ValueError("side must be 'buy' or 'sell'")
+        return v
+
+    @field_validator("book")
+    @classmethod
+    def _book(cls, v: str) -> str:
+        v = (v or "strategic").strip().lower()
+        if v not in ("strategic", "tactical", "cash"):
+            raise ValueError("book must be strategic, tactical or cash")
+        return v
+
+
+class ExecutionRecordIn(BaseModel):
+    """What the user's wallet reported for each prepared swap leg."""
+    results: list[dict]
+
+
+class RebalanceIn(BaseModel):
+    """`wallet` in the body is only a fallback; the request header wins."""
+    wallet: str | None = None
+
+
 class KeyIn(BaseModel):
     """Optional label for a new personal API key ("my laptop", "phone"...)."""
 

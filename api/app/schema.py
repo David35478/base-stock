@@ -30,6 +30,11 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS ix_wallet_accounts_address ON wallet_accounts (address)",
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_wallet_accounts_owner_address "
     "ON wallet_accounts (owner_id, address)",
+    # A book can be keyed to the Base wallet the user already connected in
+    # their own LLM: one address, one book, no key to copy.
+    "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS wallet_address VARCHAR(64)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_api_keys_wallet_address "
+    "ON api_keys (wallet_address) WHERE wallet_address IS NOT NULL",
 ]
 
 
