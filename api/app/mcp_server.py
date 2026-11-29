@@ -21,8 +21,6 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from .main import app as fastapi_app
-
 mcp = MCPServer(
     name="portfolio-manager",
     title="Portfolio Manager",
@@ -55,6 +53,10 @@ _rw = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=
 
 
 def _client() -> httpx.AsyncClient:
+    # Imported lazily: main.py mounts this module's MCP app, so a module-level
+    # import of main would be circular when mcp_server is the entry point.
+    from .main import app as fastapi_app
+
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=fastapi_app), base_url="http://internal"
     )

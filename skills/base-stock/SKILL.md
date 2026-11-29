@@ -11,17 +11,68 @@ act as the portfolio team; the human always approves and executes.
 
 ## Install (once, per LLM client)
 
-The agent is an MCP server. Any MCP client can install it:
+The agent is an MCP server exposing 25 typed tools. Pick whichever transport
+your client speaks.
 
-- **Claude Desktop / any stdio client** (`claude_desktop_config.json`):
-  ```json
-  {"mcpServers": {"base-stock": {
-      "command": "python3", "args": ["-m", "app.mcp_server"],
-      "cwd": "/path/to/base-stock/api"}}}
-  ```
-- **Claude Code**: `claude mcp add base-stock -- python3 -m app.mcp_server` (run inside `api/`)
-- **ChatGPT / web clients**: run the server with `--http` (streamable HTTP) and add the URL under Connectors.
-- **Hosted**: the deployed API already serves the tools; point the client at its URL.
+**A. Hosted (any remote MCP client — ChatGPT connectors, Claude Desktop with
+a tunnel, Cursor, LangGraph, your own loop)**
+
+The deployed API serves the tools at `/mcp` (streamable HTTP, same
+process/port as the REST API):
+
+- URL: `https://<your-railway-domain>/mcp`
+- Header: `Authorization: Bearer <MCP_AUTH_TOKEN>` — the value the deployment
+  was configured with. Without it the endpoint answers 401; if the server has
+  no `MCP_AUTH_TOKEN` set it answers 503 and stays off.
+
+Client snippets:
+
+```jsonc
+// Claude Desktop (claude_desktop_config.json) via mcp-remote bridge
+{"mcpServers": {"base-stock": {"command": "npx", "args": [
+  "-y", "mcp-remote", "https://<your-railway-domain>/mcp",
+  "--header", "Authorization: Bearer ${MCP_AUTH_TOKEN}"]}}}
+```
+
+```bash
+# Claude Code
+claude mcp add --transport http base-stock https://<your-railway-domain>/mcp \
+  --header "Authorization: Bearer $MCP_AUTH_TOKEN"
+```
+
+```python
+# Python (official mcp SDK) — also what an agent loop / LangGraph node uses
+import httpx, anyio
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+async def run():
+    async with httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as h:
+        async with streamable_http_client("https://<domain>/mcp", http_client=h) as (r, w, _):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                return await s.call_tool("get_portfolio", {})
+```
+
+For a plain function-calling model (OpenAI/Anthropic `tools=[...]`) instead of
+an MCP client, use the REST API the tools proxy: interactive schema at
+`https://<your-railway-domain>/docs`, machine schema at `/openapi.json`, one
+`POST /api/...` per tool. Same database, same audit log.
+
+**B. Local stdio (no network, same machine)**
+
+```json
+{"mcpServers": {"base-stock": {
+    "command": "python3", "args": ["-m", "app.mcp_server"],
+    "cwd": "/path/to/base-stock/api"}}}
+```
+`claude mcp add base-stock -- python3 -m app.mcp_server` (run inside `api/`),
+then `alembic upgrade head` once. Needs `DATABASE_URL`.
+
+**C. Standalone HTTP without the REST app**
+
+`cd api && python3 -m app.mcp_server --http --port 8001` serves the same
+tools (no bearer auth — put it behind your own proxy).
 
 The API needs `DATABASE_URL` (Postgres). Model keys, when used for live
 research, come from the server environment (`OPENAI_API_KEY` or
@@ -32,7 +83,8 @@ research, come from the server environment (`OPENAI_API_KEY` or
 1. **Find the asset** — `search_markets("NVIDIA")` → ticker, feed, pool.
 2. **Research** — `run_research(symbol)` runs all six agents (fundamental,
    sentiment, technician, valuation, debate, risk) and the CIO decision.
-   Takes about a minute; use `get_run_status` if you polled `run_research`.
+   Takes about a minute; use `list_research_runs` / `get_research_run` if you
+   polled `run_research`.
 3. **Read the verdict** — `get_decision(symbol)`: BUY/HOLD/SELL, conviction,
    the debate and the risk checks behind it.
 4. **Portfolio** — `get_portfolio`, `get_drift`, `get_allocation_plan` show

@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -5,9 +6,10 @@ from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
-from . import allocation, autopilot, calc, execution, portfolio, wallet
+from . import allocation, autopilot, calc, config, execution, portfolio, wallet
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
@@ -36,7 +38,11 @@ _fastapi_docs = {
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
     task = autopilot.start()
-    yield
+    # The mounted MCP app shares this process; its session manager must run.
+    from .mcp_server import mcp as mcp_server
+
+    async with mcp_server.session_manager.run():
+        yield
     autopilot.stop(task)
 
 
@@ -44,6 +50,34 @@ app = FastAPI(**_fastapi_docs, lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
+
+MCP_MOUNT_PATH = "/mcp"
+
+
+@app.middleware("http")
+async def mcp_bearer_auth(request, call_next):
+    """The MCP endpoint is public-facing and can file/approve proposals, so it
+    requires `Authorization: Bearer $MCP_AUTH_TOKEN`. Without the token set the
+    endpoint stays off (503) instead of going live unauthenticated."""
+    path = request.url.path.rstrip("/")
+    if path != MCP_MOUNT_PATH and not path.startswith(MCP_MOUNT_PATH + "/"):
+        return await call_next(request)
+    expected = config.MCP_AUTH_TOKEN
+    if not expected:
+        return JSONResponse(
+            {"detail": "MCP endpoint disabled: set MCP_AUTH_TOKEN on the server"},
+            status_code=503,
+        )
+    scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        supplied.strip().encode(), expected.encode()
+    ):
+        return JSONResponse(
+            {"detail": "unauthorized: send Authorization: Bearer <MCP_AUTH_TOKEN>"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return await call_next(request)
 
 
 def _reference_prices() -> tuple[dict[str, float], str, str]:
@@ -621,3 +655,46 @@ def wallet_autopilot(body: AutopilotIn):
                                  "interval_minutes": acct.interval_minutes}))
         db.commit()
         return _wallet_status(db)
+
+# ---------- MCP over streamable HTTP ---------------------------------------
+# Mounted in the same process and port as the REST API, so a hosted API serves
+# the tools over HTTPS at /mcp for any remote MCP client. The bearer middleware
+# above guards this path; the tools themselves run against this same app with
+# the same database, agents and audit log.
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
+from starlette.routing import Route  # noqa: E402
+
+from .mcp_server import mcp as mcp_server  # noqa: E402
+
+_allowed_hosts = [
+    h.strip() for h in config.MCP_ALLOWED_HOSTS.split(",") if h.strip()
+]
+
+
+class _PathToMCPApp:
+    """Serve the MCP app on exactly `/mcp` (and `/mcp/`) without a 307.
+
+    A Starlette Mount redirects `/mcp` -> `/mcp/`, which drops the body of an
+    MCP POST; register the ASGI app as an exact route and rewrite the path.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            scope = dict(scope, path="/", raw_path=b"/")
+        await self.inner(scope, receive, send)
+
+
+_mcp_asgi = _PathToMCPApp(
+    mcp_server.streamable_http_app(
+        streamable_http_path="/",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=bool(_allowed_hosts),
+            allowed_hosts=_allowed_hosts,
+        ),
+    )
+)
+app.router.routes.append(Route(MCP_MOUNT_PATH, endpoint=_mcp_asgi))
+app.router.routes.append(Route(MCP_MOUNT_PATH + "/", endpoint=_mcp_asgi))

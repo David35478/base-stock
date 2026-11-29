@@ -19,7 +19,10 @@ Stdio (Claude Desktop / Claude Code), from the `api/` directory:
     "cwd": "/path/to/base-stock/api"}}}
 ```
 
-Streamable HTTP (ChatGPT / web clients): `python3 -m app.mcp_server --http`.
+Streamable HTTP (ChatGPT / web clients, or any remote client): the deployed
+API mounts the MCP app at `/mcp` on the same port as the REST API, protected by
+`Authorization: Bearer $MCP_AUTH_TOKEN` (set that on the host; without it the
+path answers 503). Standalone: `python3 -m app.mcp_server --http`.
 
 ## Run it
 

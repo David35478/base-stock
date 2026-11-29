@@ -16,3 +16,9 @@ DISCOVERY_DIR = os.environ.get("DISCOVERY_DIR") or os.path.join(
 )
 SNAPSHOT_PATH = os.path.join(DISCOVERY_DIR, "tokens.json")
 UNIVERSE_PATH = os.path.join(DISCOVERY_DIR, "universe-data.json")
+
+# Remote MCP (mounted at /mcp). No token = endpoint stays disabled.
+MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")
+# Optional comma-separated Host allowlist; when set, DNS-rebinding protection
+# is enforced against it. When unset, the bearer token is the only gate.
+MCP_ALLOWED_HOSTS = os.environ.get("MCP_ALLOWED_HOSTS", "")
