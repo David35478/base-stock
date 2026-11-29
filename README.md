@@ -11,18 +11,25 @@ The agent is an MCP server — Claude Desktop, Claude Code, ChatGPT (connectors)
 or any MCP client can use it. Full instructions and the workflow live in
 [skills/base-stock/SKILL.md](skills/base-stock/SKILL.md).
 
+**Open to every user.** One deployment serves everyone: the server is
+`https://base-stock-production.up.railway.app/mcp`, research tools work with
+no key, and each user creates a private book by calling `register_key` (or
+`POST /api/keys`) and reconnecting with `Authorization: Bearer bsk_...`.
+No shared secret, no operator involvement.
+
 Stdio (Claude Desktop / Claude Code), from the `api/` directory:
 
 ```json
 {"mcpServers": {"base-stock": {
     "command": "python3", "args": ["-m", "app.mcp_server"],
-    "cwd": "/path/to/base-stock/api"}}}
+    "cwd": "/path/to/base-stock/api",
+    "env": {"BASE_STOCK_API_KEY": "bsk_..."}}}}
 ```
 
-Streamable HTTP (ChatGPT / web clients, or any remote client): the deployed
-API mounts the MCP app at `/mcp` on the same port as the REST API, protected by
-`Authorization: Bearer $MCP_AUTH_TOKEN` (set that on the host; without it the
-path answers 503). Standalone: `python3 -m app.mcp_server --http`.
+Streamable HTTP: the deployed API mounts the MCP app at `/mcp` on the same
+port as the REST API. Standalone: `python3 -m app.mcp_server --http`.
+`MCP_AUTH_TOKEN` is optional now and only kept for old clients: when set, that
+one token still maps to the shared demo book.
 
 ## Run it
 

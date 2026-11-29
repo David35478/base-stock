@@ -1,6 +1,6 @@
 ---
 name: base-stock
-description: Portfolio Manager for Coinbase tokenized stocks on Base — run the six-agent research team, get CIO decisions, check drift and file rebalance proposals through the base-stock MCP server. Use when the user asks to research a tokenized stock, review their portfolio, or rebalance.
+description: Portfolio Manager for Coinbase tokenized stocks on Base — run the six-agent research team, get CIO decisions, and keep a private simulated book with drift checks and approval-gated rebalance proposals through the base-stock MCP server. Use when the user asks to research a tokenized stock, review their portfolio, or rebalance.
 ---
 
 # base-stock — Portfolio Manager skill
@@ -9,70 +9,81 @@ An agent-managed rebalancer for Coinbase-issued tokenized stocks on Base
 (NVDAc, AAPLc, AMDc and the rest of the tradable universe). You (the LLM)
 act as the portfolio team; the human always approves and executes.
 
+## Open to every user
+
+One deployment serves everyone. No invitation, no admin, no shared secret:
+
+- **Research is public.** Market data, the six agents, the debate and CIO
+  decisions work with no key at all.
+- **Each user gets a private book.** One personal API key owns one portfolio,
+  one proposal list and one tracked wallet. Keys are created by the user
+  through the `register_key` tool (or `POST /api/keys`), never handed out by
+  an operator.
+
 ## Install (once, per LLM client)
 
-The agent is an MCP server exposing 25 typed tools. Pick whichever transport
-your client speaks.
+The agent is an MCP server exposing 26 typed tools at
 
-**A. Hosted (any remote MCP client — ChatGPT connectors, Claude Desktop with
-a tunnel, Cursor, LangGraph, your own loop)**
+```
+https://base-stock-production.up.railway.app/mcp
+```
 
-The deployed API serves the tools at `/mcp` (streamable HTTP, same
-process/port as the REST API):
-
-- URL: `https://<your-railway-domain>/mcp`
-- Header: `Authorization: Bearer <MCP_AUTH_TOKEN>` — the value the deployment
-  was configured with. Without it the endpoint answers 401; if the server has
-  no `MCP_AUTH_TOKEN` set it answers 503 and stays off.
-
-Client snippets:
+**Step 1 — add the server, no key yet.** Research tools work immediately.
 
 ```jsonc
-// Claude Desktop (claude_desktop_config.json) via mcp-remote bridge
+// Claude Desktop (claude_desktop_config.json), via the mcp-remote bridge
 {"mcpServers": {"base-stock": {"command": "npx", "args": [
-  "-y", "mcp-remote", "https://<your-railway-domain>/mcp",
-  "--header", "Authorization: Bearer ${MCP_AUTH_TOKEN}"]}}}
+  "-y", "mcp-remote", "https://base-stock-production.up.railway.app/mcp"]}}}
 ```
 
 ```bash
 # Claude Code
-claude mcp add --transport http base-stock https://<your-railway-domain>/mcp \
-  --header "Authorization: Bearer $MCP_AUTH_TOKEN"
+claude mcp add --transport http base-stock \
+  https://base-stock-production.up.railway.app/mcp
 ```
 
-```python
-# Python (official mcp SDK) — also what an agent loop / LangGraph node uses
-import httpx, anyio
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
+**Step 2 — create the user's own key.** Ask the model to run `register_key`.
+It answers with `api_key` (shown once) and the `owner_id` of the new book.
+The key is a plain string starting with `bsk_`.
 
-async def run():
-    async with httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as h:
-        async with streamable_http_client("https://<domain>/mcp", http_client=h) as (r, w, _):
-            async with ClientSession(r, w) as s:
-                await s.initialize()
-                return await s.call_tool("get_portfolio", {})
+**Step 3 — reconnect with the key** so the portfolio tools act on that book:
+
+```bash
+claude mcp remove base-stock
+claude mcp add --transport http base-stock \
+  https://base-stock-production.up.railway.app/mcp \
+  --header "Authorization: Bearer bsk_..."
 ```
 
-For a plain function-calling model (OpenAI/Anthropic `tools=[...]`) instead of
-an MCP client, use the REST API the tools proxy: interactive schema at
-`https://<your-railway-domain>/docs`, machine schema at `/openapi.json`, one
-`POST /api/...` per tool. Same database, same audit log.
+```jsonc
+// Claude Desktop: same config plus a header
+{"mcpServers": {"base-stock": {"command": "npx", "args": [
+  "-y", "mcp-remote", "https://base-stock-production.up.railway.app/mcp",
+  "--header", "Authorization: Bearer bsk_..."]}}}
+```
 
-**B. Local stdio (no network, same machine)**
+Any HTTP MCP client works the same way: URL above, header
+`Authorization: Bearer <key>` (or `X-API-Key: <key>`). Replacing a key is the
+same two-step: call `register_key` again, reconnect with the new one.
+
+**Other model APIs (OpenAI/Anthropic function calling, LangGraph, your own
+loop).** Use the REST endpoints the tools proxy: interactive schema at
+`https://base-stock-production.up.railway.app/docs`, machine schema at
+`/openapi.json`, one `POST /api/...` per tool, same key header. A new key is
+`POST /api/keys`.
+
+**Local stdio (same machine, no network).**
 
 ```json
 {"mcpServers": {"base-stock": {
     "command": "python3", "args": ["-m", "app.mcp_server"],
-    "cwd": "/path/to/base-stock/api"}}}
+    "cwd": "/path/to/base-stock/api",
+    "env": {"BASE_STOCK_API_KEY": "bsk_..."}}}}
 ```
-`claude mcp add base-stock -- python3 -m app.mcp_server` (run inside `api/`),
-then `alembic upgrade head` once. Needs `DATABASE_URL`.
 
-**C. Standalone HTTP without the REST app**
-
-`cd api && python3 -m app.mcp_server --http --port 8001` serves the same
-tools (no bearer auth — put it behind your own proxy).
+`claude mcp add base-stock -- python3 -m app.mcp_server` (run inside `api/`).
+Needs `DATABASE_URL`; without `BASE_STOCK_API_KEY` it works on the shared
+demo book. `python3 -m app.schema` brings the database up to date.
 
 The API needs `DATABASE_URL` (Postgres). Model keys, when used for live
 research, come from the server environment (`OPENAI_API_KEY` or
@@ -88,11 +99,13 @@ research, come from the server environment (`OPENAI_API_KEY` or
 3. **Read the verdict** — `get_decision(symbol)`: BUY/HOLD/SELL, conviction,
    the debate and the risk checks behind it.
 4. **Portfolio** — `get_portfolio`, `get_drift`, `get_allocation_plan` show
-   the book, drift vs targets and the deterministic trade plan.
+   the caller's book, drift vs targets and the deterministic trade plan. A
+   brand-new book is empty (404): `add_holding` seeds it, `connect_wallet` +
+   `sync_wallet` loads real on-chain balances.
 5. **Propose** — `create_proposal` files a PENDING rebalance proposal.
    Nothing moves until approved.
 6. **Approve** — with the human's explicit yes, `approve_proposal(id)` applies
-   the plan to the simulated portfolio. Never approve without a human
+   the plan to that user's simulated book. Never approve without a human
    confirmation in the conversation.
 7. **Reject** — `reject_proposal(id)` if the human declines.
 
@@ -105,7 +118,9 @@ and execution results live in that client.
 Optional read-only tracking (server side): `connect_wallet(address)` →
 `sync_wallet` reads on-chain Base balances via `eth_call` → `set_autopilot`
 turns on the monitoring agent, which re-syncs, checks drift and files
-pending proposals on an interval. It never approves or executes.
+pending proposals on an interval. It never approves or executes. Both are
+scoped to the caller's key, so one user's wallet never appears in another's
+book.
 
 If the deployment has `WALLET_MCP_URL` configured, `approve_proposal(id,
 mode="wallet")` can route the approved plan through Coinbase Wallet MCP

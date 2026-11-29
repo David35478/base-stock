@@ -13,11 +13,14 @@ from app.agents.state import NODES, AgentReport, ResearchState
 from app.db import Base, SessionLocal, engine
 from app.main import app
 from app.models import AgentRun, Asset
+from app.sync import sync_assets
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _tables():
     Base.metadata.create_all(engine)
+    with SessionLocal() as db:
+        sync_assets(db)
     yield
 
 

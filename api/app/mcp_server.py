@@ -9,17 +9,24 @@ Run with streamable HTTP (ChatGPT Actions-style remote connectors):
     cd api && python3 -m app.mcp_server --http --port 8001
 
 Tools call the FastAPI app in-process (ASGI), so the same DB, agents,
-deterministic calculators and audit log apply. Read-only market data is
-served from the synced Coinbase tokenized-stocks data; the portfolio is a
-clearly labeled SIMULATED demo book. No real trading, no custody, no keys.
+deterministic calculators and audit log apply. The deployment is multi-user:
+market data and research are shared, and each personal API key owns a private
+portfolio book. Get a key with the `register_key` tool, then run the server
+with `BASE_STOCK_API_KEY=<key>` (stdio) or send it as
+`Authorization: Bearer <key>` (HTTP). Read-only market data is served from the
+synced Coinbase tokenized-stocks data; the portfolio is a clearly labeled
+SIMULATED book. No real trading, no custody, no keys.
 """
 
 import argparse
 import json
+import os
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
+
+from . import auth
 
 mcp = MCPServer(
     name="portfolio-manager",
@@ -31,20 +38,23 @@ mcp = MCPServer(
         "proposals on a SIMULATED portfolio. Reference prices are not "
         "executable market prices. No real trade execution."
     ),
-    version="0.1.0",
+    version="0.2.0",
     instructions=(
         "Workflow: search_markets to find an asset by ticker -> run_research "
         "to run all six agents, the debate, risk checks and the CIO decision "
-        "-> get_decision for the verdict. Use get_portfolio / get_drift / "
-        "get_allocation_plan to inspect the simulated book. create_proposal "
-        "generates a pending rebalance proposal; approve_proposal applies it "
-        "to the simulated portfolio — always confirm with the human user "
-        "before approving. Real trading: the user connects their own wallet "
-        "with Coinbase Wallet MCP in this client, and executes the approved "
-        "plan there. Optionally connect_wallet (read-only) -> sync_wallet to "
-        "read live Base balances -> set_autopilot true so the manager watches "
-        "the wallet and files pending proposals; approval and execution "
-        "always stay with the human."
+        "-> get_decision for the verdict. Research needs no key. Portfolio "
+        "tools work on one private book per user: call register_key once to "
+        "create yours and get the key, then reconnect with "
+        "Authorization: Bearer <key> (or the BASE_STOCK_API_KEY environment "
+        "variable for stdio). Use get_portfolio / get_drift / "
+        "get_allocation_plan to inspect that book. create_proposal generates a "
+        "pending rebalance proposal; approve_proposal applies it — always "
+        "confirm with the human user before approving. Real trading: the user "
+        "connects their own wallet with Coinbase Wallet MCP in this client, and "
+        "executes the approved plan there. Optionally connect_wallet "
+        "(read-only) -> sync_wallet to read live Base balances -> set_autopilot "
+        "true so the manager watches the wallet and files pending proposals; "
+        "approval and execution always stay with the human."
     ),
 )
 
@@ -52,13 +62,23 @@ _ro = ToolAnnotations(readOnlyHint=True)
 _rw = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
 
 
+def _api_key() -> str:
+    """The caller's personal key: forwarded from HTTP, or from the environment
+    when this server runs over stdio."""
+    return auth.current_key.get() or os.environ.get("BASE_STOCK_API_KEY", "").strip()
+
+
 def _client() -> httpx.AsyncClient:
     # Imported lazily: main.py mounts this module's MCP app, so a module-level
     # import of main would be circular when mcp_server is the entry point.
     from .main import app as fastapi_app
 
+    key = _api_key()
+    headers = {"X-API-Key": key} if key else {"X-Anonymous": "1"}
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=fastapi_app), base_url="http://internal"
+        transport=httpx.ASGITransport(app=fastapi_app),
+        base_url="http://internal",
+        headers=headers,
     )
 
 
@@ -75,6 +95,11 @@ async def _call(method: str, path: str, **kw) -> str:
 @mcp.tool(annotations=_ro, description="API + database health, agent run reliability stats.")
 async def health() -> str:
     return await _call("GET", "/api/health")
+
+
+@mcp.tool(annotations=_ro, description="Create your own private portfolio book and return its API key (shown once). Then reconnect to this server with header 'Authorization: Bearer <key>' (or BASE_STOCK_API_KEY for stdio): the portfolio, proposal and wallet tools then act only on your book. Research tools need no key.")
+async def register_key(label: str = "") -> str:
+    return await _call("POST", "/api/keys", json={"label": label})
 
 
 @mcp.tool(annotations=_ro, description="Search tokenized stocks by ticker or name. Returns symbol, name, contract address (always identify assets by contract address, never ticker alone).")

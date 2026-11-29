@@ -199,7 +199,8 @@ def execute_proposal(db: Session, proposal: ProposalRow, address: str,
         raise ExecutionError(
             "Wallet MCP is not configured (set WALLET_MCP_URL); "
             "the simulated book is the only execution path until then")
-    wallet_row = db.query(WalletAccount).filter_by(address=address.lower()).one_or_none()
+    wallet_row = db.query(WalletAccount).filter_by(
+        address=address.lower(), owner_id=proposal.owner_id).one_or_none()
     if wallet_row is None or not wallet_row.verified:
         raise ExecutionError("verified wallet required for execution")
 

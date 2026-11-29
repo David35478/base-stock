@@ -1,4 +1,6 @@
-"""The hosted MCP surface: /mcp auth gate, typed tool contracts, real calls."""
+"""The hosted MCP surface: open research, personal keys, typed tool contracts."""
+
+import json
 
 import anyio
 import httpx2
@@ -6,9 +8,12 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from sqlalchemy import delete
 
-from app import config
+from app import auth, config
+from app.db import SessionLocal
 from app.main import app
+from app.models import ApiKey, Holding, ProposalRow, WalletAccount
 
 INIT = {
     "jsonrpc": "2.0",
@@ -22,63 +27,114 @@ INIT = {
 }
 HEADERS = {"accept": "application/json, text/event-stream"}
 
-# The 25 tools the agent exposes; a rename or a dropped tool must fail here.
+# Every tool the agent exposes; a rename or a dropped tool must fail here.
 EXPECTED_TOOLS = {
-    "health", "search_markets", "get_asset", "get_portfolio", "get_drift",
-    "get_allocation_plan", "list_proposals", "get_proposal", "add_holding",
-    "remove_holding", "create_proposal", "approve_proposal", "get_execution",
-    "reject_proposal", "run_research", "list_research_runs", "get_research_run",
-    "get_decision", "list_decisions", "get_history", "get_agent_activity",
-    "get_wallet_status", "connect_wallet", "sync_wallet", "set_autopilot",
+    "health", "register_key", "search_markets", "get_asset", "get_portfolio",
+    "get_drift", "get_allocation_plan", "list_proposals", "get_proposal",
+    "add_holding", "remove_holding", "create_proposal", "approve_proposal",
+    "get_execution", "reject_proposal", "run_research", "list_research_runs",
+    "get_research_run", "get_decision", "list_decisions", "get_history",
+    "get_agent_activity", "get_wallet_status", "connect_wallet", "sync_wallet",
+    "set_autopilot",
 }
 
 
-def test_mcp_is_disabled_without_a_configured_token(monkeypatch):
-    monkeypatch.setattr(config, "MCP_AUTH_TOKEN", "")
-    # No lifespan here: the bearer gate answers before the MCP app is reached,
-    # and the session manager may only be started once per process.
-    client = TestClient(app)
-    res = client.post("/mcp", json=INIT, headers=HEADERS)
-    assert res.status_code == 503
-    assert "MCP_AUTH_TOKEN" in res.json()["detail"]
+@pytest.fixture
+def key_books():
+    """Rate limits cleared; keys and books created by the test removed after."""
+    auth.reset_rate_limits()
+    with SessionLocal() as db:
+        top = db.query(ApiKey).order_by(ApiKey.id.desc()).first()
+    base = top.id if top else 0
+    yield base
+    with SessionLocal() as db:
+        ids = [r.id for r in db.query(ApiKey).filter(ApiKey.id > base).all()]
+        if ids:
+            db.execute(delete(Holding).where(Holding.owner_id.in_(ids)))
+            db.execute(delete(ProposalRow).where(ProposalRow.owner_id.in_(ids)))
+            db.execute(delete(WalletAccount).where(WalletAccount.owner_id.in_(ids)))
+            db.execute(delete(ApiKey).where(ApiKey.id.in_(ids)))
+            db.commit()
 
 
-def test_mcp_rejects_missing_and_wrong_tokens(monkeypatch):
-    monkeypatch.setattr(config, "MCP_AUTH_TOKEN", "s3cret")
-    client = TestClient(app)
-    assert client.post("/mcp", json=INIT, headers=HEADERS).status_code == 401
-    assert (
-        client.post(
-            "/mcp", json=INIT, headers={**HEADERS, "authorization": "Bearer nope"}
-        ).status_code
-        == 401
+def test_mcp_rejects_an_unknown_key():
+    res = TestClient(app).post(
+        "/mcp", json=INIT, headers={**HEADERS, "authorization": "Bearer nope"}
     )
+    assert res.status_code == 401
+    assert "register_key" in res.json()["detail"]
 
 
-def test_mcp_over_http_lists_typed_tools_and_calls_one(monkeypatch):
+def test_legacy_shared_token_still_maps_to_the_demo_book(monkeypatch):
     monkeypatch.setattr(config, "MCP_AUTH_TOKEN", "s3cret")
+    res = TestClient(app).get("/api/keys/me", headers={"Authorization": "Bearer s3cret"})
+    assert res.status_code == 200
+    assert res.json()["personal_key"] is False
 
+
+def test_mcp_is_open_for_research_and_each_key_owns_one_book(key_books):
     async def scenario():
         async with app.router.lifespan_context(app):
             transport = httpx2.ASGITransport(app=app)
             async with httpx2.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as guest_http:
+                async with streamable_http_client(
+                    "http://testserver/mcp", http_client=guest_http
+                ) as streams:
+                    async with ClientSession(streams[0], streams[1]) as guest:
+                        await guest.initialize()
+                        tools = (await guest.list_tools()).tools
+                        markets = await guest.call_tool("search_markets", {"search": "NVDA"})
+                        portfolio = await guest.call_tool("get_portfolio", {})
+                        minted = await guest.call_tool("register_key", {"label": "remote"})
+            key = json.loads(minted.content[0].text)["body"]["api_key"]
+            async with httpx2.AsyncClient(
                 transport=transport,
                 base_url="http://testserver",
-                headers={"Authorization": "Bearer s3cret"},
-            ) as http:
+                headers={"Authorization": f"Bearer {key}"},
+            ) as member_http:
                 async with streamable_http_client(
-                    "http://testserver/mcp", http_client=http
+                    "http://testserver/mcp", http_client=member_http
                 ) as streams:
-                    async with ClientSession(streams[0], streams[1]) as session:
-                        init = await session.initialize()
-                        tools = (await session.list_tools()).tools
-                        health = await session.call_tool("health", {})
-                        return init, tools, health
+                    async with ClientSession(streams[0], streams[1]) as member:
+                        await member.initialize()
+                        mine = await member.call_tool("get_portfolio", {})
+                        whoami = await member.call_tool("health", {})
+            return tools, markets, portfolio, key, mine, whoami
 
-    init, tools, health = anyio.run(scenario)
-    assert init.server_info.name == "portfolio-manager"
+    tools, markets, portfolio, key, mine, whoami = anyio.run(scenario)
+
     assert {t.name for t in tools} == EXPECTED_TOOLS
     for tool in tools:
         assert tool.description and tool.input_schema.get("type") == "object"
-    assert health.is_error is False
-    assert health.content and health.content[0].text
+
+    # research needs no key
+    assert json.loads(markets.content[0].text)["status"] == 200
+    # a guest cannot touch a portfolio, and is told exactly how to get one
+    guest = json.loads(portfolio.content[0].text)
+    assert guest["status"] == 401
+    assert "register_key" in guest["body"]["detail"]
+
+    # the key minted over MCP identifies its own fresh, empty book
+    assert key.startswith(auth.KEY_NAMESPACE)
+    assert json.loads(mine.content[0].text)["status"] == 404
+    assert json.loads(whoami.content[0].text)["status"] == 200
+
+    client = TestClient(app)
+    me = client.get("/api/keys/me", headers={"Authorization": f"Bearer {key}"}).json()
+    assert me["personal_key"] is True and me["owner_id"] > 0
+
+    client.post(
+        "/api/portfolio/holdings",
+        json={"book": "cash", "quantity": 1000},
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    assert client.get(
+        "/api/portfolio", headers={"Authorization": f"Bearer {key}"}
+    ).status_code == 200
+
+    other = client.post("/api/keys", json={"label": "second"}).json()["api_key"]
+    assert client.get(
+        "/api/portfolio", headers={"Authorization": f"Bearer {other}"}
+    ).status_code == 404

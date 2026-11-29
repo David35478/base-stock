@@ -5,6 +5,7 @@ import json
 from sqlalchemy.orm import Session
 
 from . import calc
+from .auth import owner
 from .config import UNIVERSE_PATH
 from .models import Asset, Holding
 
@@ -28,12 +29,14 @@ def universe_rows() -> list[dict] | None:
         return None
 
 
-def load_positions(db: Session) -> list[calc.Position]:
+def load_positions(db: Session, owner_id: int | None = None) -> list[calc.Position]:
+    owner_id = owner() if owner_id is None else owner_id
     prices, source, _ = reference_prices()
-    addresses = [h.asset_address for h in db.query(Holding).all() if h.asset_address]
+    held = db.query(Holding).filter(Holding.owner_id == owner_id).order_by(Holding.id).all()
+    addresses = [h.asset_address for h in held if h.asset_address]
     assets = {a.contract_address: a for a in db.query(Asset).filter(Asset.contract_address.in_(addresses or [""]))}
     out = []
-    for h in db.query(Holding).order_by(Holding.id).all():
+    for h in held:
         price = None
         sym = None
         if h.book == "cash":

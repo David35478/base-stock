@@ -104,3 +104,14 @@ class ProposalApproveIn(BaseModel):
         if v not in ("simulated", "wallet"):
             raise ValueError("mode must be 'simulated' or 'wallet'")
         return v
+
+
+class KeyIn(BaseModel):
+    """Optional label for a new personal API key ("my laptop", "phone"...)."""
+
+    label: str = ""
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, v: str) -> str:
+        return (v or "").strip()[:64]

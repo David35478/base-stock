@@ -4,19 +4,19 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
-from . import allocation, autopilot, calc, config, execution, portfolio, wallet
+from . import allocation, auth, autopilot, calc, config, execution, portfolio, schema, wallet
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
 from .db import Base, SessionLocal, engine
-from .models import (AgentReportRow, AgentRun, Asset, AuditLog, DecisionRow,
+from .models import (AgentReportRow, AgentRun, ApiKey, Asset, AuditLog, DecisionRow,
                      ExecutionLeg, Holding, ProposalRow, WalletAccount)
-from .schemas import (AssetOut, AutopilotIn, HoldingIn, HoldingOut,
+from .schemas import (AssetOut, AutopilotIn, HoldingIn, HoldingOut, KeyIn,
                       PortfolioOut, ProposalApproveIn, WalletConnectIn,
                       WalletStatusOut)
 from .sync import assets_are_stale, sync_assets
@@ -25,17 +25,20 @@ logging.basicConfig(level=logging.INFO)
 
 _fastapi_docs = {
     "title": "Portfolio Manager API",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": (
-        "Read-only market data for Coinbase tokenized stocks (B20) on Base, "
-        "plus a clearly labeled SIMULATED demo portfolio. Reference prices are "
-        "not executable market prices. No trading, no custody, no wallet keys."
+        "Multi-user research and portfolio service for Coinbase tokenized "
+        "stocks (B20) on Base. Market data and agent research are shared; each "
+        "personal API key (POST /api/keys) owns one isolated simulated book, "
+        "exposed to LLM apps at /mcp. Reference prices are not executable "
+        "market prices. No trading, no custody, no wallet keys."
     ),
 }
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    schema.ensure_schema()
     Base.metadata.create_all(engine)
     task = autopilot.start()
     # The mounted MCP app shares this process; its session manager must run.
@@ -54,30 +57,72 @@ app.add_middleware(
 MCP_MOUNT_PATH = "/mcp"
 
 
+def _oid() -> int:
+    """Owner of the request in flight.
+
+    A personal API key resolves to its own id (>0) and a fully isolated book.
+    Callers with no key use the legacy shared demo book (0). Anonymous MCP
+    callers (-1) get the public research tools only: portfolio endpoints answer
+    401 with the one step needed instead of touching anyone's book.
+    """
+    owner_id = auth.owner()
+    if owner_id < 0:
+        raise HTTPException(
+            401,
+            "personal API key required for portfolio tools: call register_key to "
+            "get your own key, then reconnect to /mcp with "
+            "Authorization: Bearer <key>",
+        )
+    return owner_id
+
+
 @app.middleware("http")
-async def mcp_bearer_auth(request, call_next):
-    """The MCP endpoint is public-facing and can file/approve proposals, so it
-    requires `Authorization: Bearer $MCP_AUTH_TOKEN`. Without the token set the
-    endpoint stays off (503) instead of going live unauthenticated."""
+async def user_key_middleware(request, call_next):
+    """Turn a personal API key into an owner and scope the whole request to it.
+
+    `/mcp` without a key stays reachable for read-only research. `MCP_AUTH_TOKEN`,
+    when still configured, keeps working as the shared demo key for old clients.
+    """
     path = request.url.path.rstrip("/")
-    if path != MCP_MOUNT_PATH and not path.startswith(MCP_MOUNT_PATH + "/"):
-        return await call_next(request)
-    expected = config.MCP_AUTH_TOKEN
-    if not expected:
-        return JSONResponse(
-            {"detail": "MCP endpoint disabled: set MCP_AUTH_TOKEN on the server"},
-            status_code=503,
-        )
+    is_mcp = path == MCP_MOUNT_PATH or path.startswith(MCP_MOUNT_PATH + "/")
     scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(
-        supplied.strip().encode(), expected.encode()
-    ):
-        return JSONResponse(
-            {"detail": "unauthorized: send Authorization: Bearer <MCP_AUTH_TOKEN>"},
-            status_code=401,
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return await call_next(request)
+    raw = supplied.strip() if scheme.lower() == "bearer" else ""
+    raw = raw or request.headers.get("x-api-key", "").strip()
+
+    owner_id = auth.ANONYMOUS if is_mcp else auth.LEGACY_DEMO
+    raw_key = ""
+    if not raw and request.headers.get("x-anonymous") == "1":
+        # In-process MCP calls run on the session manager's own task, so the
+        # request context does not survive: the tool client states identity
+        # explicitly instead of relying on a context variable.
+        owner_id = auth.ANONYMOUS
+    if raw:
+        legacy = config.MCP_AUTH_TOKEN
+        if legacy and hmac.compare_digest(raw.encode(), legacy.strip().encode()):
+            owner_id = auth.LEGACY_DEMO
+        else:
+            with SessionLocal() as db:
+                row = auth.resolve(db, raw)
+            if row is None:
+                return JSONResponse(
+                    {"detail": "unknown or revoked API key; get one with the "
+                               "register_key tool or POST /api/keys"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            owner_id = row.id
+            raw_key = raw
+
+    ctx_owner = auth.current_owner.set(owner_id)
+    ctx_key = auth.current_key.set(raw_key)
+    ctx_ip = auth.current_client_ip.set(
+        request.client.host if request.client else "")
+    try:
+        return await call_next(request)
+    finally:
+        auth.current_owner.reset(ctx_owner)
+        auth.current_key.reset(ctx_key)
+        auth.current_client_ip.reset(ctx_ip)
 
 
 def _reference_prices() -> tuple[dict[str, float], str, str]:
@@ -114,10 +159,11 @@ def get_asset(address: str):
 
 def _positions(db) -> list[tuple[Holding, calc.Position]]:
     prices, source, _ = portfolio.reference_prices()
-    addresses = [h.asset_address for h in db.query(Holding).all() if h.asset_address]
+    held = db.query(Holding).filter(Holding.owner_id == _oid()).order_by(Holding.id).all()
+    addresses = [h.asset_address for h in held if h.asset_address]
     assets = {a.contract_address: a for a in db.query(Asset).filter(Asset.contract_address.in_(addresses or [""]))}
     out = []
-    for h in db.query(Holding).order_by(Holding.id).all():
+    for h in held:
         price = None
         sym = None
         fetched = None
@@ -162,15 +208,16 @@ def get_portfolio():
 
 @app.post("/api/portfolio/holdings", response_model=HoldingOut, status_code=201)
 def add_holding(body: HoldingIn):
+    owner_id = _oid()
     with SessionLocal() as db:
         if body.book != "cash":
             asset = db.get(Asset, body.asset_address or "")
             if not asset:
                 raise HTTPException(400, "unknown asset_address; pick one from /api/assets")
         h = Holding(book=body.book, asset_address=body.asset_address if body.book != "cash" else None,
-                    quantity=body.quantity, label="demo")
+                    quantity=body.quantity, label="demo", owner_id=owner_id)
         db.add(h)
-        db.add(AuditLog(actor="user", action="holding.create",
+        db.add(AuditLog(owner_id=owner_id, actor="user", action="holding.create",
                         payload={"book": body.book, "asset": body.asset_address, "quantity": body.quantity}))
         db.commit()
         db.refresh(h)
@@ -183,12 +230,14 @@ def add_holding(body: HoldingIn):
 
 @app.delete("/api/portfolio/holdings/{holding_id}", status_code=204)
 def delete_holding(holding_id: int):
+    owner_id = _oid()
     with SessionLocal() as db:
         h = db.get(Holding, holding_id)
-        if not h:
+        if not h or h.owner_id != owner_id:
             raise HTTPException(404, "holding not found")
         db.delete(h)
-        db.add(AuditLog(actor="user", action="holding.delete", payload={"id": holding_id}))
+        db.add(AuditLog(owner_id=owner_id, actor="user", action="holding.delete",
+                        payload={"id": holding_id}))
         db.commit()
 
 
@@ -198,7 +247,7 @@ def delete_holding(holding_id: int):
 @app.get("/api/allocation/drift")
 def get_drift():
     with SessionLocal() as db:
-        positions = portfolio.load_positions(db)
+        positions = portfolio.load_positions(db, owner_id=_oid())
         return {"drift": allocation.drift(positions),
                 "targets": allocation.TARGETS, "band": allocation.BAND}
 
@@ -206,20 +255,22 @@ def get_drift():
 @app.get("/api/allocation/plan")
 def get_plan():
     with SessionLocal() as db:
-        positions = portfolio.load_positions(db)
+        positions = portfolio.load_positions(db, owner_id=_oid())
         return allocation.plan(positions, portfolio.universe_rows())
 
 
 @app.post("/api/proposals", status_code=201)
 def create_proposal():
     """Generate a rebalance proposal (drift + trade plan) pending approval."""
+    owner_id = _oid()
     with SessionLocal() as db:
-        positions = portfolio.load_positions(db)
+        positions = portfolio.load_positions(db, owner_id=owner_id)
         drift_rows = allocation.drift(positions)
         plan = allocation.plan(positions, portfolio.universe_rows())
-        row = ProposalRow(drift_payload={"rows": drift_rows}, plan_payload=plan, status="pending")
+        row = ProposalRow(owner_id=owner_id, drift_payload={"rows": drift_rows},
+                          plan_payload=plan, status="pending")
         db.add(row)
-        db.add(AuditLog(actor="allocation_engine", action="proposal.created",
+        db.add(AuditLog(owner_id=owner_id, actor="allocation_engine", action="proposal.created",
                         payload={"orders": len(plan["orders"])}))
         db.commit()
         return {"id": row.id, "status": row.status, "orders": plan["orders"],
@@ -229,7 +280,8 @@ def create_proposal():
 @app.get("/api/proposals")
 def list_proposals(limit: int = Query(default=50, ge=1, le=200)):
     with SessionLocal() as db:
-        rows = db.query(ProposalRow).order_by(ProposalRow.id.desc()).limit(limit).all()
+        rows = (db.query(ProposalRow).filter(ProposalRow.owner_id == _oid())
+                  .order_by(ProposalRow.id.desc()).limit(limit).all())
         return [
             {
                 "id": r.id, "status": r.status,
@@ -241,25 +293,31 @@ def list_proposals(limit: int = Query(default=50, ge=1, le=200)):
         ]
 
 
+def _get_proposal(db, proposal_id: int) -> ProposalRow:
+    r = db.get(ProposalRow, proposal_id)
+    if r is None or r.owner_id != _oid():
+        raise HTTPException(404, "proposal not found")
+    return r
+
+
 @app.get("/api/proposals/{proposal_id}")
 def get_proposal(proposal_id: int):
     with SessionLocal() as db:
-        r = db.get(ProposalRow, proposal_id)
-        if r is None:
-            raise HTTPException(404, "proposal not found")
+        r = _get_proposal(db, proposal_id)
         return {"id": r.id, "status": r.status, "drift": r.drift_payload,
                 "plan": r.plan_payload, "cio_gate": r.cio_gate,
                 "created_at": r.created_at, "decided_at": r.decided_at}
 
 
-def _apply_order(db, order: dict) -> None:
-    """Apply one planned order to the simulated book: adjust the existing
+def _apply_order(db, order: dict, owner_id: int) -> None:
+    """Apply one planned order to the owner's simulated book: adjust the existing
     holding, or create one when the target symbol is not held yet."""
     addr = order["asset_address"]
     qty = float(order["quantity"])
     if order["side"] == "sell":
         held = db.query(Holding).filter(Holding.asset_address == addr,
-                                        Holding.book == order["book"]).all()
+                                        Holding.book == order["book"],
+                                        Holding.owner_id == owner_id).all()
         remaining = qty
         for h in held:
             if remaining <= 0:
@@ -271,12 +329,15 @@ def _apply_order(db, order: dict) -> None:
                 db.delete(h)
     else:
         h = db.query(Holding).filter(Holding.asset_address == addr,
-                                     Holding.book == order["book"]).first()
+                                     Holding.book == order["book"],
+                                     Holding.owner_id == owner_id).first()
         if h:
             h.quantity = float(h.quantity) + qty
         else:
-            db.add(Holding(book=order["book"], asset_address=addr, quantity=qty, label="demo"))
-    db.add(AuditLog(actor="allocation_engine", action=f"proposal.applied.{order['side']}",
+            db.add(Holding(book=order["book"], asset_address=addr, quantity=qty,
+                           label="demo", owner_id=owner_id))
+    db.add(AuditLog(owner_id=owner_id, actor="allocation_engine",
+                    action=f"proposal.applied.{order['side']}",
                     payload={"symbol": order["symbol"], "asset_address": addr,
                              "quantity": round(qty, 8),
                              "notional_usd": order["notional_usd"]}))
@@ -285,25 +346,23 @@ def _apply_order(db, order: dict) -> None:
 @app.post("/api/proposals/{proposal_id}/approve")
 def approve_proposal(proposal_id: int, body: ProposalApproveIn | None = None):
     """User approval. Default mode `simulated`: apply every order to the
-    simulated demo portfolio. Mode `wallet` executes the plan as real swaps
+    caller's simulated book. Mode `wallet` executes the plan as real swaps
     through Coinbase Wallet MCP — the user's own wallet signs, the manager
     never holds keys. The simulated book is NOT touched in wallet mode; the
     wallet's on-chain balances (via /api/wallet/sync) are the source of truth."""
     mode = (body.mode if body else None) or "simulated"
     with SessionLocal() as db:
-        r = db.get(ProposalRow, proposal_id)
-        if r is None:
-            raise HTTPException(404, "proposal not found")
+        r = _get_proposal(db, proposal_id)
         if r.status != "pending":
             raise HTTPException(409, f"proposal already {r.status}")
         if mode == "wallet":
             return _approve_wallet_mode(db, r)
         orders = r.plan_payload.get("orders", [])
         for o in orders:
-            _apply_order(db, o)
+            _apply_order(db, o, r.owner_id)
         r.status = "approved"
         r.decided_at = datetime.now(timezone.utc)
-        db.add(AuditLog(actor="user", action="proposal.approved",
+        db.add(AuditLog(owner_id=r.owner_id, actor="user", action="proposal.approved",
                         payload={"proposal_id": r.id, "orders": len(orders)}))
         db.commit()
         return {"id": r.id, "status": r.status, "applied_orders": len(orders),
@@ -311,7 +370,7 @@ def approve_proposal(proposal_id: int, body: ProposalApproveIn | None = None):
 
 
 def _approve_wallet_mode(db, r: ProposalRow):
-    acct = db.query(WalletAccount).one_or_none()
+    acct = db.query(WalletAccount).filter_by(owner_id=r.owner_id).one_or_none()
     if acct is None or not acct.verified:
         raise HTTPException(409, "wallet mode needs a verified wallet: POST /api/wallet/connect with a signature first")
     if not execution.configured():
@@ -320,14 +379,14 @@ def _approve_wallet_mode(db, r: ProposalRow):
     try:
         result = execution.execute_proposal(db, r, acct.address)
     except execution.ExecutionError as e:
-        db.add(AuditLog(actor="execution", action="proposal.execution.refused",
+        db.add(AuditLog(owner_id=r.owner_id, actor="execution", action="proposal.execution.refused",
                         payload={"proposal_id": r.id, "reason": str(e)[:500]}))
         db.commit()
         # nothing executed: the proposal stays pending so approval can be retried
         raise HTTPException(502, f"wallet execution refused, proposal still pending: {e}")
     r.status = "approved" if result["failed"] is None else "execution_failed"
     r.decided_at = datetime.now(timezone.utc)
-    db.add(AuditLog(actor="user", action="proposal.approved",
+    db.add(AuditLog(owner_id=r.owner_id, actor="user", action="proposal.approved",
                     payload={"proposal_id": r.id, "orders": len(orders), "mode": "wallet"}))
     db.commit()
     legs = db.query(ExecutionLeg).filter_by(proposal_id=r.id).order_by(ExecutionLeg.id).all()
@@ -340,25 +399,22 @@ def _approve_wallet_mode(db, r: ProposalRow):
 def proposal_execution(proposal_id: int):
     """Execution legs (swaps) recorded for a proposal, newest plan first."""
     with SessionLocal() as db:
-        r = db.get(ProposalRow, proposal_id)
-        if r is None:
-            raise HTTPException(404, "proposal not found")
-        legs = db.query(ExecutionLeg).filter_by(proposal_id=proposal_id) \
+        r = _get_proposal(db, proposal_id)
+        legs = db.query(ExecutionLeg).filter_by(proposal_id=r.id) \
                    .order_by(ExecutionLeg.id).all()
-        return {"proposal_id": proposal_id, "legs": execution.leg_summary(legs)}
+        return {"proposal_id": r.id, "legs": execution.leg_summary(legs)}
 
 
 @app.post("/api/proposals/{proposal_id}/reject")
 def reject_proposal(proposal_id: int):
     with SessionLocal() as db:
-        r = db.get(ProposalRow, proposal_id)
-        if r is None:
-            raise HTTPException(404, "proposal not found")
+        r = _get_proposal(db, proposal_id)
         if r.status != "pending":
             raise HTTPException(409, f"proposal already {r.status}")
         r.status = "rejected"
         r.decided_at = datetime.now(timezone.utc)
-        db.add(AuditLog(actor="user", action="proposal.rejected", payload={"proposal_id": r.id}))
+        db.add(AuditLog(owner_id=r.owner_id, actor="user", action="proposal.rejected",
+                        payload={"proposal_id": r.id}))
         db.commit()
         return {"id": r.id, "status": r.status}
 
@@ -368,7 +424,8 @@ def reject_proposal(proposal_id: int):
 
 @app.get("/api/history")
 def decision_history(limit: int = Query(default=100, ge=1, le=500)):
-    """Unified audit trail: decisions, proposals, research runs, approvals."""
+    """Unified audit trail for the caller's book plus shared research decisions."""
+    owner_id = _oid()
     with SessionLocal() as db:
         events: list[dict] = []
         for r in db.query(DecisionRow).order_by(DecisionRow.id.desc()).limit(limit).all():
@@ -379,16 +436,18 @@ def decision_history(limit: int = Query(default=100, ge=1, le=500)):
                 "risk_blockers": (r.payload or {}).get("risk_blockers", []),
                 "created_at": r.created_at,
             })
-        for p in db.query(ProposalRow).order_by(ProposalRow.id.desc()).limit(limit).all():
+        proposals = (db.query(ProposalRow).filter(ProposalRow.owner_id == owner_id)
+                       .order_by(ProposalRow.id.desc()).limit(limit).all())
+        for p in proposals:
             events.append({
                 "kind": "rebalance_proposal", "id": p.id, "status": p.status,
                 "orders": len(p.plan_payload.get("orders", [])),
                 "net_cash_usd": p.plan_payload.get("net_cash_usd"),
                 "created_at": p.created_at, "decided_at": p.decided_at,
             })
-        for a in (
-            db.query(AuditLog).order_by(AuditLog.id.desc()).limit(limit).all()
-        ):
+        audits = (db.query(AuditLog).filter(AuditLog.owner_id == owner_id)
+                    .order_by(AuditLog.id.desc()).limit(limit).all())
+        for a in audits:
             events.append({
                 "kind": "audit", "id": a.id, "actor": a.actor, "action": a.action,
                 "payload": a.payload, "created_at": a.created_at,
@@ -475,7 +534,14 @@ _AGENT_DESCRIPTIONS = {
 
 
 @app.post("/api/research/runs/{address}", status_code=201)
-def start_research_run(address: str):
+def start_research_run(address: str, request: Request = None):
+    if auth.owner() < 1:  # research is open to everyone, with a fair-use limit
+        internal = request is not None and request.headers.get("x-anonymous") == "1"
+        bucket = f"research:{'mcp' if internal else (auth.current_client_ip.get() or 'local')}"
+        if auth.rate_limited(bucket, 300 if internal else 60, 3600):
+            raise HTTPException(
+                429, "anonymous research limit reached; "
+                     "create a personal key with POST /api/keys")
     with SessionLocal() as db:
         ctx = load_context(db, address) or load_context(db, address.lower())
         if ctx is None:
@@ -577,14 +643,74 @@ def list_decisions(limit: int = Query(default=50, ge=1, le=200)):
         ]
 
 
+# ---------- Personal API keys: one key, one private book ----------
+
+
+@app.post("/api/keys", status_code=201)
+def create_personal_key(body: KeyIn | None = None, request: Request = None):
+    """Create a personal, isolated book and return its key once.
+
+    Open to anyone (rate limited per address): this is how a new user joins.
+    Only a hash is stored, so the key cannot be shown again.
+    """
+    client = (request.client.host if request and request.client else "unknown")
+    internal = request is not None and request.headers.get("x-anonymous") == "1"
+    bucket = f"keys:{'mcp' if internal else client}"
+    if auth.rate_limited(bucket, 100 if internal else 10, 3600):
+        raise HTTPException(429, "too many keys from this address; try again later")
+    label = (body.label if body else "") or ""
+    with SessionLocal() as db:
+        raw, row = auth.create_key(db, label)
+    return {
+        "api_key": raw,
+        "prefix": row.prefix,
+        "label": row.label,
+        "owner_id": row.id,
+        "note": "store it now: only a hash is kept, the key cannot be shown again",
+        "use": "send it as 'Authorization: Bearer <api_key>' (or X-API-Key) on /mcp "
+               "and /api; the research tools work without a key",
+    }
+
+
+@app.get("/api/keys/me")
+def whoami():
+    """Is a personal key in use on this request, and which book does it own?"""
+    owner_id = auth.owner()
+    if owner_id < 1:
+        return {"personal_key": False, "owner_id": owner_id,
+                "note": ("anonymous MCP caller: research only"
+                         if owner_id < 0 else
+                         "no key on this request: the legacy shared demo book, not a personal book")}
+    with SessionLocal() as db:
+        row = db.get(ApiKey, owner_id)
+    return {"personal_key": True, "owner_id": owner_id, "prefix": row.prefix,
+            "label": row.label, "created_at": row.created_at,
+            "last_used_at": row.last_used_at}
+
+
+@app.delete("/api/keys/me", status_code=204)
+def revoke_my_key():
+    """Revoke the key used on this request. Its book stays stored but is closed."""
+    owner_id = _oid()
+    if owner_id < 1:
+        raise HTTPException(409, "no personal key on this request: nothing to revoke")
+    with SessionLocal() as db:
+        row = db.get(ApiKey, owner_id)
+        if row is not None:
+            row.revoked = True
+            db.commit()
+
+
 # ---------- Wallet connection (read-only, Base) + autopilot ----------
 
 
 def _wallet_status(db) -> WalletStatusOut:
-    acct = db.query(WalletAccount).one_or_none()
+    owner_id = _oid()
+    acct = db.query(WalletAccount).filter_by(owner_id=owner_id).one_or_none()
     if acct is None:
         return WalletStatusOut(address=None)
-    positions = db.query(Holding).filter_by(label=wallet.WALLET_LABEL).count()
+    positions = db.query(Holding).filter_by(label=wallet.WALLET_LABEL,
+                                            owner_id=owner_id).count()
     if not positions:
         return WalletStatusOut(
             address=acct.address, verified=acct.verified, autopilot=acct.autopilot,
@@ -592,7 +718,7 @@ def _wallet_status(db) -> WalletStatusOut:
             last_sync_at=acct.last_sync_at.isoformat() if acct.last_sync_at else None,
             last_scan_at=acct.last_scan_at.isoformat() if acct.last_scan_at else None,
             positions=0, total_value_usd=None)
-    pos = portfolio.load_positions(db)
+    pos = portfolio.load_positions(db, owner_id=owner_id)
     wallet_pos = [p for p in pos if p.book == "cash"] + [
         p for p in pos if p.book != "cash"]
     total = sum((p.quantity * p.reference_price or 0.0) if p.reference_price is not None else 0.0
@@ -619,20 +745,23 @@ def wallet_status():
 def wallet_connect(body: WalletConnectIn):
     """Track a Base wallet. With message+signature it verifies ownership (EIP-191);
     without them it is unverified read-only tracking of public balances."""
+    owner_id = _oid()
     with SessionLocal() as db:
-        wallet.connect_wallet(db, body.address, body.message, body.signature)
+        wallet.connect_wallet(db, body.address, body.message, body.signature,
+                              owner_id=owner_id)
         return _wallet_status(db)
 
 
 @app.post("/api/wallet/sync", response_model=WalletStatusOut)
 def wallet_sync():
     """Read live on-chain balances via eth_call and replace wallet-labeled holdings."""
+    owner_id = _oid()
     with SessionLocal() as db:
-        acct = db.query(WalletAccount).one_or_none()
+        acct = db.query(WalletAccount).filter_by(owner_id=owner_id).one_or_none()
         if acct is None:
             raise HTTPException(404, "no wallet connected; POST /api/wallet/connect first")
         try:
-            wallet.sync_wallet_holdings(db, acct.address)
+            wallet.sync_wallet_holdings(db, acct.address, owner_id=owner_id)
         except Exception as e:
             raise HTTPException(502, f"Base RPC failed: {e}")
         return _wallet_status(db)
@@ -642,15 +771,16 @@ def wallet_sync():
 def wallet_autopilot(body: AutopilotIn):
     """Turn the monitoring agent on/off. It files pending proposals only —
     approval and any future execution always stay with the human."""
+    owner_id = _oid()
     with SessionLocal() as db:
-        acct = db.query(WalletAccount).one_or_none()
+        acct = db.query(WalletAccount).filter_by(owner_id=owner_id).one_or_none()
         if acct is None:
             raise HTTPException(404, "no wallet connected; POST /api/wallet/connect first")
         if body.enabled and not acct.verified:
             raise HTTPException(409, "verify wallet ownership (sign) before enabling autopilot")
         acct.autopilot = body.enabled
         acct.interval_minutes = max(5, min(1440, body.interval_minutes))
-        db.add(AuditLog(actor="user", action="autopilot.set",
+        db.add(AuditLog(owner_id=owner_id, actor="user", action="autopilot.set",
                         payload={"enabled": acct.autopilot,
                                  "interval_minutes": acct.interval_minutes}))
         db.commit()

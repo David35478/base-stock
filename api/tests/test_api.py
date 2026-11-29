@@ -91,8 +91,12 @@ def test_portfolio_roundtrip_create_and_delete(client):
     assert abs(sum(pf["weights"].values()) - 1.0) < 1e-6
 
     assert client.delete(f"/api/portfolio/holdings/{hid}").status_code == 204
-    pf2 = client.get("/api/portfolio").json()
-    assert not any(h["id"] == hid for h in pf2["holdings"])
+    pf2 = client.get("/api/portfolio")
+    if pf2.status_code == 404:
+        assert pf2.json()["detail"].startswith("portfolio empty")
+    else:
+        assert pf2.status_code == 200
+        assert not any(h["id"] == hid for h in pf2.json()["holdings"])
 
 
 def test_add_holding_rejects_unknown_asset_and_bad_book(client):

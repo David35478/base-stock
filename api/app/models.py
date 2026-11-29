@@ -28,10 +28,26 @@ class Asset(Base):
     data: Mapped[dict] = mapped_column(JSONB, default=dict)
 
 
+class ApiKey(Base):
+    """One personal key per user; its id is the owner id of that user's book."""
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    prefix: Mapped[str] = mapped_column(String(16))
+    label: Mapped[str] = mapped_column(String(64), default="")
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Holding(Base):
     __tablename__ = "holdings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                          server_default="0", index=True)
     book: Mapped[str] = mapped_column(String(16))  # strategic | tactical | cash
     asset_address: Mapped[str | None] = mapped_column(
         String(64), ForeignKey("assets.contract_address"), nullable=True
@@ -62,6 +78,8 @@ class ProposalRow(Base):
     __tablename__ = "rebalance_proposals"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                          server_default="0", index=True)
     drift_payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     plan_payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
@@ -73,12 +91,14 @@ class ProposalRow(Base):
 
 
 class WalletAccount(Base):
-    """A connected (read-only) Base wallet tracked by the manager."""
+    """A connected (read-only) Base wallet tracked by one owner's book."""
 
     __tablename__ = "wallet_accounts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    address: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                          server_default="0", index=True)
+    address: Mapped[str] = mapped_column(String(64), index=True)
     verified: Mapped[bool] = mapped_column(Boolean, default=False)
     autopilot: Mapped[bool] = mapped_column(Boolean, default=False)
     interval_minutes: Mapped[int] = mapped_column(Integer, default=60)
@@ -119,6 +139,8 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                          server_default="0", index=True)
     actor: Mapped[str] = mapped_column(String(64))
     action: Mapped[str] = mapped_column(String(64))
     payload: Mapped[dict] = mapped_column(JSONB, default=dict)

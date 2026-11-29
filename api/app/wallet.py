@@ -16,6 +16,7 @@ from eth_account.messages import encode_defunct
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
+from .auth import owner as current_owner
 from .models import Asset, AuditLog, Holding, WalletAccount
 
 log = logging.getLogger(__name__)
@@ -67,11 +68,13 @@ def read_balances(address: str, tokens: dict[str, int], rpc_url: str = BASE_RPC_
     return balances
 
 
-def sync_wallet_holdings(db: Session, address: str) -> dict:
-    """Replace `wallet`-labeled holdings with the wallet's live on-chain balances."""
-    wallet = db.query(WalletAccount).filter_by(address=address.lower()).one_or_none()
+def sync_wallet_holdings(db: Session, address: str, owner_id: int | None = None) -> dict:
+    """Replace this owner's `wallet`-labeled holdings with live on-chain balances."""
+    owner_id = current_owner() if owner_id is None else owner_id
+    wallet = db.query(WalletAccount).filter_by(
+        address=address.lower(), owner_id=owner_id).one_or_none()
     if wallet is None:
-        wallet = WalletAccount(address=address.lower(), verified=False)
+        wallet = WalletAccount(address=address.lower(), verified=False, owner_id=owner_id)
         db.add(wallet)
         db.flush()
 
@@ -81,20 +84,21 @@ def sync_wallet_holdings(db: Session, address: str) -> dict:
 
     balances = read_balances(address, tokens)
 
-    db.execute(delete(Holding).where(Holding.label == WALLET_LABEL))
+    db.execute(delete(Holding).where(Holding.label == WALLET_LABEL,
+                                     Holding.owner_id == owner_id))
     created = []
     for asset in assets:
         qty = balances.get(asset.contract_address.lower(), 0.0)
         if qty > 0:
             created.append(Holding(book="strategic", asset_address=asset.contract_address,
-                                   quantity=qty, label=WALLET_LABEL))
+                                   quantity=qty, label=WALLET_LABEL, owner_id=owner_id))
     usdc_qty = balances.get(USDC_BASE, 0.0)
     if usdc_qty > 0:
         created.append(Holding(book="cash", asset_address=None, quantity=usdc_qty,
-                               label=WALLET_LABEL))
+                               label=WALLET_LABEL, owner_id=owner_id))
     db.add_all(created)
     wallet.last_sync_at = utcnow()
-    db.add(AuditLog(actor="wallet", action="wallet.sync", payload={
+    db.add(AuditLog(owner_id=owner_id, actor="wallet", action="wallet.sync", payload={
         "address": address.lower(), "positions": len(created),
         "chain": f"base:{BASE_CHAIN_ID}", "rpc": BASE_RPC_URL,
     }))
@@ -103,16 +107,19 @@ def sync_wallet_holdings(db: Session, address: str) -> dict:
             "assets": [h.asset_address for h in created]}
 
 
-def connect_wallet(db: Session, address: str, message: str | None, signature: str | None) -> WalletAccount:
+def connect_wallet(db: Session, address: str, message: str | None, signature: str | None,
+                   owner_id: int | None = None) -> WalletAccount:
     """Register a wallet to track. Ownership is proven with an EIP-191 signature
     when provided; balances are public data, so unverified read-only tracking works too."""
+    owner_id = current_owner() if owner_id is None else owner_id
     address = address.lower()
-    existing = db.query(WalletAccount).filter_by(address=address).one_or_none()
-    wallet = existing or WalletAccount(address=address)
+    existing = db.query(WalletAccount).filter_by(
+        address=address, owner_id=owner_id).one_or_none()
+    wallet = existing or WalletAccount(address=address, owner_id=owner_id)
     wallet.verified = bool(signature and message) and verify_signature(
         message, signature) == address
     db.add(wallet)
-    db.add(AuditLog(actor="user", action="wallet.connect", payload={
+    db.add(AuditLog(owner_id=owner_id, actor="user", action="wallet.connect", payload={
         "address": address, "verified": wallet.verified,
         "mode": "signature" if signature else "unverified_read_only",
     }))
