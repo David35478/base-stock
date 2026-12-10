@@ -13,8 +13,9 @@ deterministic calculators and audit log apply. The deployment is multi-user:
 market data and research are shared, and each user owns a private portfolio
 book. Identity is either the Base wallet address the user already connected in
 their own LLM (pass it as `wallet` to every portfolio/wallet tool — no key
-needed) or a personal API key from `register_key` (`BASE_STOCK_API_KEY` for
-stdio, `Authorization: Bearer <key>` for HTTP). Read-only market data is served
+needed) or a personal API key minted at `POST /api/keys`
+(`BASE_STOCK_API_KEY` for stdio, `Authorization: Bearer <key>` for HTTP).
+Read-only market data is served
 from the synced Coinbase tokenized-stocks data; the portfolio is a clearly
 labeled SIMULATED book. No real trading, no custody, no keys.
 """
@@ -48,9 +49,9 @@ mcp = MCPServer(
         "and wallet tools work on one private book per user, selected by the "
         "user's own Base wallet address: ask for it once (the wallet they "
         "already connected in their wallet app or Base wallet MCP) and pass it "
-        "as wallet on every portfolio/wallet tool. A personal key from "
-        "register_key (or Authorization: Bearer <key>) also works and takes "
-        "precedence. Use get_portfolio / get_drift / "
+        "as wallet on every portfolio/wallet tool. A personal key (or "
+        "Authorization: Bearer <key>) also works and takes precedence. Use "
+        "get_portfolio / get_drift / "
         "get_allocation_plan to inspect that book. create_proposal generates a "
         "pending rebalance proposal; approve_proposal applies it — always "
         "confirm with the human user before approving. Real trading: the user "
@@ -131,11 +132,6 @@ async def health() -> str:
     return await _call("GET", "/api/health")
 
 
-@mcp.tool(annotations=_ro, description="Optional: create a personal API key for this book instead of using the wallet address. Most users do not need this — pass your Base wallet address to the portfolio tools instead. Returns the key once; a key and a wallet address select different books.")
-async def register_key(label: str = "") -> str:
-    return await _call("POST", "/api/keys", json={"label": label})
-
-
 @mcp.tool(annotations=_ro, description="Search tokenized stocks by ticker or name. Returns symbol, name, contract address (always identify assets by contract address, never ticker alone).")
 async def search_markets(search: str = "") -> str:
     return await _call("GET", "/api/assets", params={"search": search})
@@ -169,20 +165,6 @@ async def list_proposals(wallet: Wallet = None) -> str:
 @mcp.tool(annotations=_ro, description="One rebalance proposal from this user's book: full plan with orders, costs, post-rebalance allocation and risk impact. Pass wallet = the user's Base wallet address.")
 async def get_proposal(proposal_id: int, wallet: Wallet = None) -> str:
     return await _call("GET", f"/api/proposals/{proposal_id}", wallet=wallet)
-
-
-@mcp.tool(annotations=_rw, description="Add a holding to this user's SIMULATED portfolio. book: strategic, tactical or cash (cash holdings are USDC, asset_address must be null). Pass wallet = the user's Base wallet address.")
-async def add_holding(book: str, quantity: float, wallet: Wallet = None,
-                      asset_address: str | None = None) -> str:
-    return await _call(
-        "POST", "/api/portfolio/holdings", wallet=wallet,
-        json={"book": book, "quantity": quantity, "asset_address": asset_address},
-    )
-
-
-@mcp.tool(annotations=_rw, description="Remove a holding from this user's SIMULATED portfolio by its holding id. Pass wallet = the user's Base wallet address.")
-async def remove_holding(holding_id: int, wallet: Wallet = None) -> str:
-    return await _call("DELETE", f"/api/portfolio/holdings/{holding_id}", wallet=wallet)
 
 
 @mcp.tool(annotations=_rw, description="Generate a PENDING rebalance proposal from this user's drift and the deterministic trade plan. Nothing is applied until approved. Pass wallet = the user's Base wallet address.")
@@ -305,6 +287,75 @@ async def record_execution(proposal_id: int, results: str, wallet: Wallet = None
 @mcp.tool(annotations=_rw, description="REBALANCE the user's own Base wallet in one call: sync on-chain balances, compute drift against the target policy, file a pending proposal and return the exact `swaps` (sells first: they fund the buys). Then call your wallet MCP `swap` tool per item and finish with record_execution. Pass wallet = the user's Base wallet address.")
 async def rebalance(wallet: Wallet = None) -> str:
     return await _call("POST", "/api/wallet/rebalance", wallet=wallet, json={})
+
+
+@mcp.tool(annotations=_ro, description="This user's policy: target weights per book, rebalance band, risk limits (max single order / 24h turnover / position cap) and notification webhook. Pass wallet = the user's Base wallet address.")
+async def get_policy(wallet: Wallet = None) -> str:
+    return await _call("GET", "/api/policy", wallet=wallet)
+
+
+@mcp.tool(annotations=_rw, description="Set THIS user's target allocation. targets = JSON object {\"strategic\": {\"NVDAc\": 0.4, \"AAPLc\": 0.2}, \"tactical\": {\"AMDc\": 0.5}, \"cash\": {}}. Weights are 0..1 per book and must sum to at most 1.0 (the remainder is cash). band is the rebalance threshold as a fraction (0.05 = 5%). Get the user's confirmation before changing their policy. Pass wallet = the user's Base wallet address.")
+async def set_targets(targets: str, wallet: Wallet = None, band: float | None = None) -> str:
+    try:
+        parsed = json.loads(targets)
+    except Exception:
+        return json.dumps({"status": 400, "body": {
+            "detail": "targets must be a JSON object of {book: {symbol: weight}}"}})
+    body: dict = {"targets": parsed}
+    if band is not None:
+        body["band"] = band
+    return await _call("PUT", "/api/policy/targets", wallet=wallet, json=body)
+
+
+@mcp.tool(annotations=_rw, description="Set THIS user's risk limits: risk = JSON object with any of max_order_usd (largest single order, dollars), max_daily_usd (24h turnover, dollars), max_position_pct (largest single asset share after a buy, 0..1). Limits are enforced before any order is sized. Pass wallet = the user's Base wallet address.")
+async def set_risk_limits(risk: str, wallet: Wallet = None) -> str:
+    try:
+        parsed = json.loads(risk)
+    except Exception:
+        return json.dumps({"status": 400, "body": {
+            "detail": "risk must be a JSON object of limit name -> number"}})
+    return await _call("PUT", "/api/policy/risk", wallet=wallet, json={"risk": parsed})
+
+
+@mcp.tool(annotations=_rw, description="Set the webhook this user's agent posts to when a proposal is filed, drift breaches the band, or an execution finishes. Send an empty string to turn it off. Pass wallet = the user's Base wallet address.")
+async def set_notifications(webhook_url: str, wallet: Wallet = None) -> str:
+    return await _call("PUT", "/api/policy/notify", wallet=wallet,
+                       json={"webhook_url": webhook_url})
+
+
+@mcp.tool(annotations=_ro, description="Cost basis and P&L for this user's book: per-position cost, market value, unrealized and realized P&L, plus totals. Pass wallet = the user's Base wallet address.")
+async def get_performance(wallet: Wallet = None) -> str:
+    return await _call("GET", "/api/performance", wallet=wallet)
+
+
+@mcp.tool(annotations=_rw, description="Create a standing order for THIS user: kind limit_buy (fires when price <= trigger_price, needs notional_usd), limit_sell (price >= trigger_price, needs quantity) or dca_buy (buys notional_usd every interval_days). A match files a normal PENDING proposal — the wallet still signs. Pass wallet = the user's Base wallet address.")
+async def create_standing_order(kind: str, symbol: str, wallet: Wallet = None,
+                                notional_usd: float | None = None,
+                                quantity: float | None = None,
+                                trigger_price: float | None = None,
+                                interval_days: int | None = None,
+                                book: str = "strategic") -> str:
+    body = {"kind": kind, "symbol": symbol, "book": book}
+    for key, value in (("notional_usd", notional_usd), ("quantity", quantity),
+                       ("trigger_price", trigger_price), ("interval_days", interval_days)):
+        if value is not None:
+            body[key] = value
+    return await _call("POST", "/api/orders", wallet=wallet, json=body)
+
+
+@mcp.tool(annotations=_ro, description="List this user's standing orders (limit buys/sells and DCA schedules) with status, trigger, schedule and last proposal. Pass wallet = the user's Base wallet address.")
+async def list_standing_orders(wallet: Wallet = None) -> str:
+    return await _call("GET", "/api/orders", wallet=wallet)
+
+
+@mcp.tool(annotations=_rw, description="Cancel one of this user's active standing orders by id. Pass wallet = the user's Base wallet address.")
+async def cancel_standing_order(order_id: int, wallet: Wallet = None) -> str:
+    return await _call("DELETE", f"/api/orders/{order_id}", wallet=wallet)
+
+
+@mcp.tool(annotations=_rw, description="Evaluate this user's active standing orders now: compares the reference price with each trigger (and the calendar with each DCA schedule) and files pending proposals for the ones that fire, returning their swaps. Pass wallet = the user's Base wallet address.")
+async def run_standing_orders(wallet: Wallet = None) -> str:
+    return await _call("POST", "/api/orders/run", wallet=wallet)
 
 
 def main() -> None:

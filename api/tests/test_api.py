@@ -14,7 +14,8 @@ def _tables():
 
 @pytest.fixture()
 def client():
-    return TestClient(app)
+    # No identity means no book any more: every REST test acts as one wallet.
+    return TestClient(app, headers={"X-Wallet-Address": "0x" + "a1" * 20})
 
 
 # --- deterministic calc (never the LLM's job) ---
@@ -76,33 +77,27 @@ def test_assets_list_has_source_and_fetched_at(client):
         assert row["fetched_at"]
 
 
-def test_portfolio_roundtrip_create_and_delete(client):
+def test_portfolio_roundtrip_seeded_book_and_empty_state(client):
+    from app import auth
+    from app.db import SessionLocal
+    from tests.support import seed_holding
+
     assets = client.get("/api/assets", params={"search": "AAPL"}).json()
     addr = assets[0]["contract_address"]
-    r = client.post("/api/portfolio/holdings",
-                    json={"book": "tactical", "asset_address": addr, "quantity": 2.5})
-    assert r.status_code == 201, r.text
-    hid = r.json()["id"]
-    assert r.json()["book"] == "tactical"
+    with SessionLocal() as db:
+        owner_id = auth.wallet_owner(db, "0x" + "a1" * 20)
+    hid = seed_holding(owner_id, book="tactical", quantity=2.5, asset_address=addr)
 
     pf = client.get("/api/portfolio").json()
-    assert pf["label"] == "SIMULATED / DEMO"
+    assert pf["label"] == "SIMULATED"
     assert any(h["id"] == hid for h in pf["holdings"])
     assert abs(sum(pf["weights"].values()) - 1.0) < 1e-6
 
-    assert client.delete(f"/api/portfolio/holdings/{hid}").status_code == 204
-    pf2 = client.get("/api/portfolio")
-    if pf2.status_code == 404:
-        assert pf2.json()["detail"].startswith("portfolio empty")
-    else:
-        assert pf2.status_code == 200
-        assert not any(h["id"] == hid for h in pf2.json()["holdings"])
 
-
-def test_add_holding_rejects_unknown_asset_and_bad_book(client):
-    assert client.post("/api/portfolio/holdings",
-                       json={"book": "tactical", "asset_address": "0xdead", "quantity": 1}).status_code == 400
-    assert client.post("/api/portfolio/holdings",
-                       json={"book": "yolo", "quantity": 1}).status_code == 422
-    assert client.post("/api/portfolio/holdings",
-                       json={"book": "cash", "quantity": -5}).status_code == 422
+def test_manual_holdings_are_retired(client):
+    """The chain is the source of truth: manual writes are gone, not silently kept."""
+    r = client.post("/api/portfolio/holdings",
+                    json={"book": "tactical", "asset_address": "0xdead", "quantity": 1})
+    assert r.status_code == 410
+    assert "wallet/sync" in r.json()["detail"]
+    assert client.delete("/api/portfolio/holdings/1").status_code == 410

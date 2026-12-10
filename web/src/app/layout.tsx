@@ -16,6 +16,7 @@ const NAV = [
   { href: "/history", label: "History" },
   { href: "/allocation", label: "Allocation" },
   { href: "/portfolio", label: "Portfolio" },
+  { href: "/policy", label: "Policy" },
   { href: "/wallet", label: "Wallet" },
 ];
 

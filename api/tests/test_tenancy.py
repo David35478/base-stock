@@ -8,6 +8,7 @@ from app import auth
 from app.db import SessionLocal
 from app.main import app
 from app.models import ApiKey, AuditLog, Holding, ProposalRow, WalletAccount
+from tests.support import seed_holding
 
 ADDR = "0x00000000000000000000000000000000000000aa"
 
@@ -50,30 +51,20 @@ def test_every_user_gets_a_key_and_its_own_owner(keys):
 
 def test_holdings_are_private_to_each_key(keys):
     client, a, b = keys
-    assert client.get("/api/portfolio").status_code in (200, 404)  # shared demo book
-    before = len(client.get("/api/portfolio").json().get("holdings", [])) \
-        if client.get("/api/portfolio").status_code == 200 else 0
+    # no key and no wallet means no book at all — there is no shared demo book
+    assert client.get("/api/portfolio").status_code == 401
 
-    res = client.post("/api/portfolio/holdings", json={"book": "cash", "quantity": 2500},
-                      headers=_h(a["api_key"]))
-    assert res.status_code == 201
+    res = seed_holding(a["owner_id"], book="cash", quantity=2500)
 
     alice = client.get("/api/portfolio", headers=_h(a["api_key"]))
     bob = client.get("/api/portfolio", headers=_h(b["api_key"]))
     assert alice.status_code == 200 and alice.json()["holdings"][0]["quantity"] == 2500
     assert bob.status_code == 404  # bob's book is empty, not alice's
 
-    # a personal book never leaks into the shared demo book
-    demo = client.get("/api/portfolio")
-    assert demo.status_code in (200, 404)
-    if demo.status_code == 200:
-        assert len(demo.json()["holdings"]) == before
-
 
 def test_proposals_and_history_are_private(keys):
     client, a, b = keys
-    client.post("/api/portfolio/holdings", json={"book": "cash", "quantity": 5000},
-                headers=_h(a["api_key"]))
+    seed_holding(a["owner_id"], book="cash", quantity=5000)
     created = client.post("/api/proposals", headers=_h(a["api_key"]))
     assert created.status_code == 201
     pid = created.json()["id"]
@@ -121,9 +112,8 @@ def test_wallet_address_is_the_users_own_book(keys):
     b = {"X-Wallet-Address": WALLET_B.upper().replace("0X", "0x")}
 
     assert client.get("/api/portfolio", headers=a).status_code == 404  # fresh book
-    created = client.post("/api/portfolio/holdings",
-                          json={"book": "cash", "quantity": 750}, headers=a)
-    assert created.status_code == 201
+    with SessionLocal() as db:
+        seed_holding(auth.wallet_owner(db, WALLET_A), book="cash", quantity=750)
     alice = client.get("/api/portfolio", headers=a)
     assert alice.status_code == 200
     assert [h["quantity"] for h in alice.json()["holdings"]] == [750]
@@ -139,11 +129,8 @@ def test_wallet_address_is_the_users_own_book(keys):
 
     # a wallet-keyed book has no key to revoke
     assert client.delete("/api/keys/me", headers=a).status_code == 409
-    # and it is not the shared demo book
-    demo = client.get("/api/portfolio")
-    assert demo.status_code in (200, 404)
-    if demo.status_code == 200:
-        assert all(h["quantity"] != 750 for h in demo.json()["holdings"])
+    # and it is not an anonymous book: no identity, no book
+    assert client.get("/api/portfolio").status_code == 401
 
     assert client.get("/api/portfolio",
                       headers={"X-Wallet-Address": "0xnothex"}).status_code == 400

@@ -35,6 +35,40 @@ export interface Portfolio {
   holdings: Holding[];
 }
 
+const KEY_STORAGE = "base-stock-key";
+let keyPromise: Promise<string | null> | null = null;
+
+// There is no shared demo book: the dashboard mints one personal key per
+// browser on first use and keeps it in localStorage, so each visitor gets an
+// isolated SIMULATED book.
+function personalKey(): Promise<string | null> {
+  if (keyPromise) return keyPromise;
+  keyPromise = (async () => {
+    const saved = localStorage.getItem(KEY_STORAGE);
+    if (saved) return saved;
+    try {
+      const res = await fetch(`${API_BASE}/api/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label: "web dashboard" }),
+      });
+      if (!res.ok) return null;
+      const key = (await res.json()).api_key as string;
+      localStorage.setItem(KEY_STORAGE, key);
+      return key;
+    } catch {
+      return null;
+    }
+  })();
+  return keyPromise;
+}
+
+export async function authHeaders(): Promise<Record<string, string>> {
+  if (typeof window === "undefined") return {};
+  const key = await personalKey();
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, { cache: "no-store", ...init });
   if (!res.ok) {

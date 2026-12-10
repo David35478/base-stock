@@ -92,7 +92,7 @@ class AutopilotIn(BaseModel):
 
 
 class ProposalApproveIn(BaseModel):
-    """Approval mode: `simulated` (default) applies to the demo book;
+    """Approval mode: `simulated` (default) applies to the tracked book;
     `wallet` executes real swaps through Coinbase Wallet MCP (the user's
     own wallet signs every swap; never enabled by default)."""
     mode: str = "simulated"
@@ -115,6 +115,7 @@ class TradeIn(BaseModel):
     notional_usd: float | None = None
     quantity: float | None = None
     book: str = "strategic"
+    allow_stale: bool = False
 
     @field_validator("side")
     @classmethod
@@ -141,6 +142,34 @@ class ExecutionRecordIn(BaseModel):
 class RebalanceIn(BaseModel):
     """`wallet` in the body is only a fallback; the request header wins."""
     wallet: str | None = None
+
+
+class PolicyTargetsIn(BaseModel):
+    """Target weights per book: {book: {symbol: weight}}. The remainder of a
+    book is cash; weights must not exceed 1.0 per book."""
+    targets: dict
+    band: float | None = None
+
+
+class PolicyRiskIn(BaseModel):
+    """Risk limits in dollars (and max_position_pct as a fraction)."""
+    risk: dict
+
+
+class PolicyNotifyIn(BaseModel):
+    """Per-owner webhook; send an empty string to turn notifications off."""
+    webhook_url: str = ""
+
+
+class StandingOrderIn(BaseModel):
+    """A limit order (kind limit_buy/limit_sell) or a DCA schedule (dca_buy)."""
+    kind: str
+    symbol: str
+    book: str = "strategic"
+    notional_usd: float | None = None
+    quantity: float | None = None
+    trigger_price: float | None = None
+    interval_days: int | None = None
 
 
 class KeyIn(BaseModel):

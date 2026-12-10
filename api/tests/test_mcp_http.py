@@ -10,10 +10,11 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import delete
 
-from app import auth, config, mcp_server
+from app import auth, mcp_server
 from app.db import SessionLocal
 from app.main import app
 from app.models import ApiKey, Holding, ProposalRow, WalletAccount
+from tests.support import seed_holding
 
 INIT = {
     "jsonrpc": "2.0",
@@ -29,20 +30,23 @@ HEADERS = {"accept": "application/json, text/event-stream"}
 
 # Every tool the agent exposes; a rename or a dropped tool must fail here.
 EXPECTED_TOOLS = {
-    "health", "register_key", "search_markets", "get_asset", "get_portfolio",
+    "health", "search_markets", "get_asset", "get_portfolio",
     "get_drift", "get_allocation_plan", "list_proposals", "get_proposal",
-    "add_holding", "remove_holding", "create_proposal", "approve_proposal",
+    "create_proposal", "approve_proposal",
     "get_execution", "reject_proposal", "run_research", "list_research_runs",
     "get_research_run", "get_decision", "list_decisions", "get_history",
     "get_agent_activity", "get_wallet_status", "connect_wallet", "sync_wallet",
     "set_autopilot", "buy_stock", "sell_stock", "prepare_swaps",
     "record_execution", "rebalance",
+    "get_policy", "set_targets", "set_risk_limits", "set_notifications",
+    "get_performance", "create_standing_order", "list_standing_orders",
+    "cancel_standing_order", "run_standing_orders",
 }
 
 
 BOOK_TOOLS = {
     "get_portfolio", "get_drift", "get_allocation_plan", "list_proposals",
-    "get_proposal", "add_holding", "remove_holding", "create_proposal",
+    "get_proposal", "create_proposal",
     "approve_proposal", "get_execution", "reject_proposal", "get_history",
     "get_wallet_status", "sync_wallet", "set_autopilot", "buy_stock",
     "sell_stock", "prepare_swaps", "record_execution", "rebalance",
@@ -82,17 +86,15 @@ def test_mcp_wallet_argument_scopes_a_private_book(key_books):
     """
     async def scenario():
         empty = await mcp_server._call("GET", "/api/portfolio", wallet=WALLET_MCP)
-        added = await mcp_server._call(
-            "POST", "/api/portfolio/holdings", wallet=WALLET_MCP,
-            json={"book": "cash", "quantity": 300, "asset_address": None})
+        with SessionLocal() as db:
+            seed_holding(auth.wallet_owner(db, WALLET_MCP), book="cash", quantity=300)
         mine = await mcp_server._call("GET", "/api/portfolio", wallet=WALLET_MCP)
         other = await mcp_server._call("GET", "/api/portfolio", wallet=WALLET_OTHER)
         bad = await mcp_server._call("GET", "/api/portfolio", wallet="0xnope")
-        return empty, added, mine, other, bad
+        return empty, mine, other, bad
 
-    empty, added, mine, other, bad = anyio.run(scenario)
+    empty, mine, other, bad = anyio.run(scenario)
     assert json.loads(empty)["status"] == 404
-    assert json.loads(added)["status"] == 201
     body = json.loads(mine)
     assert body["status"] == 200
     assert [h["quantity"] for h in body["body"]["holdings"]] == [300]
@@ -111,14 +113,7 @@ def test_mcp_rejects_an_unknown_key():
         "/mcp", json=INIT, headers={**HEADERS, "authorization": "Bearer nope"}
     )
     assert res.status_code == 401
-    assert "register_key" in res.json()["detail"]
-
-
-def test_legacy_shared_token_still_maps_to_the_demo_book(monkeypatch):
-    monkeypatch.setattr(config, "MCP_AUTH_TOKEN", "s3cret")
-    res = TestClient(app).get("/api/keys/me", headers={"Authorization": "Bearer s3cret"})
-    assert res.status_code == 200
-    assert res.json()["personal_key"] is False
+    assert "POST /api/keys" in res.json()["detail"]
 
 
 def test_mcp_is_open_for_research_and_each_key_owns_one_book(key_books):
@@ -138,13 +133,14 @@ def test_mcp_is_open_for_research_and_each_key_owns_one_book(key_books):
                         portfolio = await guest.call_tool("get_portfolio", {})
                         wallet_empty = await guest.call_tool(
                             "get_portfolio", {"wallet": WALLET_MCP})
-                        wallet_added = await guest.call_tool(
-                            "add_holding",
-                            {"book": "cash", "quantity": 120, "wallet": WALLET_MCP})
+                        with SessionLocal() as db:
+                            seed_holding(auth.wallet_owner(db, WALLET_MCP),
+                                         book="cash", quantity=120)
                         wallet_mine = await guest.call_tool(
                             "get_portfolio", {"wallet": WALLET_MCP})
-                        minted = await guest.call_tool("register_key", {"label": "remote"})
-            key = json.loads(minted.content[0].text)["body"]["api_key"]
+                        minted = await guest_http.post(
+                            "/api/keys", json={"label": "remote"})
+            key = minted.json()["api_key"]
             async with httpx2.AsyncClient(
                 transport=transport,
                 base_url="http://testserver",
@@ -158,10 +154,10 @@ def test_mcp_is_open_for_research_and_each_key_owns_one_book(key_books):
                         mine = await member.call_tool("get_portfolio", {})
                         whoami = await member.call_tool("health", {})
             return (tools, markets, portfolio, key, mine, whoami,
-                    wallet_empty, wallet_added, wallet_mine)
+                    wallet_empty, wallet_mine)
 
     (tools, markets, portfolio, key, mine, whoami,
-     wallet_empty, wallet_added, wallet_mine) = anyio.run(scenario)
+     wallet_empty, wallet_mine) = anyio.run(scenario)
 
     assert {t.name for t in tools} == EXPECTED_TOOLS
     for tool in tools:
@@ -176,11 +172,10 @@ def test_mcp_is_open_for_research_and_each_key_owns_one_book(key_books):
     # a guest cannot touch a portfolio, and is told exactly how to get one
     guest = json.loads(portfolio.content[0].text)
     assert guest["status"] == 401
-    assert "register_key" in guest["body"]["detail"]
+    assert "POST /api/keys" in guest["body"]["detail"]
 
     # ...but the Base wallet address they already connected opens their own book
     assert json.loads(wallet_empty.content[0].text)["status"] == 404
-    assert json.loads(wallet_added.content[0].text)["status"] == 201
     wallet_book = json.loads(wallet_mine.content[0].text)
     assert wallet_book["status"] == 200
     assert [h["quantity"] for h in wallet_book["body"]["holdings"]] == [120]
@@ -194,11 +189,7 @@ def test_mcp_is_open_for_research_and_each_key_owns_one_book(key_books):
     me = client.get("/api/keys/me", headers={"Authorization": f"Bearer {key}"}).json()
     assert me["personal_key"] is True and me["owner_id"] > 0
 
-    client.post(
-        "/api/portfolio/holdings",
-        json={"book": "cash", "quantity": 1000},
-        headers={"Authorization": f"Bearer {key}"},
-    )
+    seed_holding(me["owner_id"], book="cash", quantity=1000)
     assert client.get(
         "/api/portfolio", headers={"Authorization": f"Bearer {key}"}
     ).status_code == 200

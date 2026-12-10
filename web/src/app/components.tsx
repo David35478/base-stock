@@ -2,7 +2,9 @@
 
 import { useEffect, useState } from "react";
 
-export function useApi<T>(path: string) {
+import { authHeaders } from "@/lib/api";
+
+export function useApi<T>(path: string, refreshKey = 0) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -10,8 +12,12 @@ export function useApi<T>(path: string) {
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    fetch(`${path}`, { cache: "no-store" })
+    authHeaders()
+      .then((headers) => fetch(`${path}`, { cache: "no-store", headers }))
       .then(async (r) => {
+        // 404 is an empty book, not a failure: a fresh personal book has no
+        // holdings until the first sync or seeded position.
+        if (r.status === 404) return null;
         if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
         return r.json();
       })
@@ -21,7 +27,7 @@ export function useApi<T>(path: string) {
     return () => {
       alive = false;
     };
-  }, [path]);
+  }, [path, refreshKey]);
 
   return { data, error, loading };
 }

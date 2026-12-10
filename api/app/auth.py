@@ -7,12 +7,14 @@ seeing or touching each other's book.
 
 Owners are plain integers:
 
-* ``id > 0``  a row in ``api_keys``, created by ``POST /api/keys`` or the MCP
-  ``register_key`` tool, or on first use by the Base wallet address the user
-  sent (``X-Wallet-Address`` header / ``wallet`` query parameter / MCP tool
-  argument) — a wallet-scoped row stores that address in ``wallet_address``;
-* ``0``       the legacy shared demo book (no key, e.g. local REST use);
-* ``-1``      an anonymous MCP caller: public research tools only.
+* ``id > 0``  a row in ``api_keys``, created by ``POST /api/keys``, or on first
+  use by the Base wallet address the user sent (``X-Wallet-Address`` header /
+  ``wallet`` query parameter / MCP tool argument) — a wallet-scoped row stores
+  that address in ``wallet_address``;
+* ``-1``      a caller with no identity: public research tools only.
+
+There is no shared book: a request without a key or a wallet address cannot
+read or change any portfolio.
 """
 
 import hashlib
@@ -26,10 +28,9 @@ from sqlalchemy.orm import Session
 from .models import ApiKey
 
 ANONYMOUS = -1
-LEGACY_DEMO = 0
 KEY_NAMESPACE = "bsk_"
 
-current_owner: ContextVar[int] = ContextVar("current_owner", default=LEGACY_DEMO)
+current_owner: ContextVar[int] = ContextVar("current_owner", default=ANONYMOUS)
 current_key: ContextVar[str] = ContextVar("current_key", default="")
 current_wallet: ContextVar[str] = ContextVar("current_wallet", default="")
 current_client_ip: ContextVar[str] = ContextVar("current_client_ip", default="")

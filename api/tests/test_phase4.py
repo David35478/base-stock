@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app import allocation, calc
+from app import allocation, auth, calc
 from app.db import SessionLocal
 from app.main import app
 from app.models import AuditLog, Holding, ProposalRow
@@ -61,16 +61,20 @@ def test_planner_ignores_small_drift_within_band():
 
 
 def test_proposal_approve_updates_holdings_and_audit():
-    c = TestClient(app)
+    wallet = "0x" + "e5" * 20
+    c = TestClient(app, headers={"X-Wallet-Address": wallet})
     with SessionLocal() as db:
         # set up a drifted strategic book: 1.0 NVDAc, no AAPLc
+        owner = auth.wallet_owner(db, wallet)
         addr = db.scalars(select(__import__("app.models", fromlist=["Asset"]).Asset)
                           .where(__import__("app.models", fromlist=["Asset"]).Asset.symbol == "NVDAc")).first().contract_address
-        db.query(Holding).delete()
-        db.add(Holding(book="strategic", asset_address=addr, quantity=1.0, label="demo"))
-        db.add(Holding(book="cash", asset_address=None, quantity=10.0, label="demo"))
+        db.query(Holding).filter(Holding.owner_id == owner).delete()
+        db.add(Holding(book="strategic", asset_address=addr, quantity=1.0,
+                       label="demo", owner_id=owner))
+        db.add(Holding(book="cash", asset_address=None, quantity=10.0,
+                       label="demo", owner_id=owner))
         db.commit()
-        pre = db.query(Holding).count()
+        pre = db.query(Holding).filter(Holding.owner_id == owner).count()
 
     drift = c.get("/api/allocation/drift")
     assert drift.status_code == 200

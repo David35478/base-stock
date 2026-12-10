@@ -1,4 +1,3 @@
-import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -9,8 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
-from . import (allocation, auth, autopilot, calc, config, execution, portfolio,
-               schema, trading, wallet)
+from . import (allocation, auth, autopilot, calc, config, execution, notify,
+               performance, policy, portfolio, schema, standing_orders, trading,
+               wallet)
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
@@ -18,11 +18,17 @@ from .db import Base, SessionLocal, engine
 from .models import (AgentReportRow, AgentRun, ApiKey, Asset, AuditLog, DecisionRow,
                      ExecutionLeg, Holding, ProposalRow, WalletAccount)
 from .schemas import (AssetOut, AutopilotIn, ExecutionRecordIn, HoldingIn,
-                      HoldingOut, KeyIn, PortfolioOut, ProposalApproveIn,
-                      RebalanceIn, TradeIn, WalletConnectIn, WalletStatusOut)
+                      HoldingOut, KeyIn, PolicyNotifyIn, PolicyRiskIn,
+                      PolicyTargetsIn, PortfolioOut, ProposalApproveIn,
+                      RebalanceIn, StandingOrderIn, TradeIn, WalletConnectIn,
+                      WalletStatusOut)
 from .sync import assets_are_stale, sync_assets
 
 logging.basicConfig(level=logging.INFO)
+
+# The audit trail and the dedicated decisions endpoint must agree on which
+# decisions a viewer can see, so both read the same default cap.
+DECISIONS_DEFAULT_LIMIT = 50
 
 _fastapi_docs = {
     "title": "Portfolio Manager API",
@@ -61,18 +67,18 @@ MCP_MOUNT_PATH = "/mcp"
 def _oid() -> int:
     """Owner of the request in flight.
 
-    A personal API key resolves to its own id (>0) and a fully isolated book.
-    Callers with no key use the legacy shared demo book (0). Anonymous MCP
-    callers (-1) get the public research tools only: portfolio endpoints answer
-    401 with the one step needed instead of touching anyone's book.
+    A personal API key or Base wallet address resolves to its own id (>0) and a
+    fully isolated book. Callers with neither (-1) get the public research
+    tools only: portfolio endpoints answer 401 with the one step needed instead
+    of touching anyone's book.
     """
     owner_id = auth.owner()
     if owner_id < 0:
         raise HTTPException(
             401,
             "tell the agent your Base wallet address (0x…) so it can scope the "
-            "portfolio to your own book, or connect with a personal key from "
-            "register_key",
+            "portfolio to your own book, or send a personal key minted at "
+            "POST /api/keys",
         )
     return owner_id
 
@@ -82,8 +88,7 @@ async def user_key_middleware(request, call_next):
     """Turn a personal API key or a Base wallet address into an owner, and scope
     the whole request to it.
 
-    `/mcp` without either stays reachable for read-only research. `MCP_AUTH_TOKEN`,
-    when still configured, keeps working as the shared demo key for old clients.
+    `/mcp` without either stays reachable for read-only research.
     """
     path = request.url.path.rstrip("/")
     is_mcp = path == MCP_MOUNT_PATH or path.startswith(MCP_MOUNT_PATH + "/")
@@ -91,30 +96,21 @@ async def user_key_middleware(request, call_next):
     raw = supplied.strip() if scheme.lower() == "bearer" else ""
     raw = raw or request.headers.get("x-api-key", "").strip()
 
-    owner_id = auth.ANONYMOUS if is_mcp else auth.LEGACY_DEMO
+    owner_id = auth.ANONYMOUS
     raw_key = ""
     wallet_addr = ""
-    if not raw and request.headers.get("x-anonymous") == "1":
-        # In-process MCP calls run on the session manager's own task, so the
-        # request context does not survive: the tool client states identity
-        # explicitly instead of relying on a context variable.
-        owner_id = auth.ANONYMOUS
     if raw:
-        legacy = config.MCP_AUTH_TOKEN
-        if legacy and hmac.compare_digest(raw.encode(), legacy.strip().encode()):
-            owner_id = auth.LEGACY_DEMO
-        else:
-            with SessionLocal() as db:
-                row = auth.resolve(db, raw)
-            if row is None:
-                return JSONResponse(
-                    {"detail": "unknown or revoked API key; get one with the "
-                               "register_key tool or POST /api/keys"},
-                    status_code=401,
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            owner_id = row.id
-            raw_key = raw
+        with SessionLocal() as db:
+            row = auth.resolve(db, raw)
+        if row is None:
+            return JSONResponse(
+                {"detail": "unknown or revoked API key; mint one with "
+                           "POST /api/keys"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        owner_id = row.id
+        raw_key = raw
     elif request.headers.get("x-anonymous") != "1":
         # No key: the Base wallet address the user already connected in their
         # own LLM selects their own private book (one address, one book).
@@ -220,46 +216,23 @@ def get_portfolio():
             )
             for h, p in pairs
         ]
-        personal = _oid() >= 1
-        return PortfolioOut(label="SIMULATED" if personal else "SIMULATED / DEMO",
-                            holdings=holdings, **{
+        return PortfolioOut(label="SIMULATED", holdings=holdings, **{
             k: summary[k] for k in ("total_value_usd", "unpriced_positions", "allocation_usd", "weights")
         })
 
 
-@app.post("/api/portfolio/holdings", response_model=HoldingOut, status_code=201)
+@app.post("/api/portfolio/holdings", response_model=HoldingOut, status_code=201, include_in_schema=False)
 def add_holding(body: HoldingIn):
-    owner_id = _oid()
-    with SessionLocal() as db:
-        if body.book != "cash":
-            asset = db.get(Asset, body.asset_address or "")
-            if not asset:
-                raise HTTPException(400, "unknown asset_address; pick one from /api/assets")
-        h = Holding(book=body.book, asset_address=body.asset_address if body.book != "cash" else None,
-                    quantity=body.quantity, label="demo", owner_id=owner_id)
-        db.add(h)
-        db.add(AuditLog(owner_id=owner_id, actor="user", action="holding.create",
-                        payload={"book": body.book, "asset": body.asset_address, "quantity": body.quantity}))
-        db.commit()
-        db.refresh(h)
-        pairs = _positions(db)
-        _, p = next((hh, pp) for hh, pp in pairs if hh.id == h.id)
-        return HoldingOut(id=h.id, book=h.book, asset_address=h.asset_address, symbol=p.symbol,
-                          quantity=float(h.quantity), label=h.label, reference_price=p.reference_price,
-                          price_source=p.price_source, value_usd=calc.position_value(p))
+    raise HTTPException(
+        410, "manual holdings are retired: the chain is the source of truth — "
+             "POST /api/wallet/sync to read real balances")
 
 
-@app.delete("/api/portfolio/holdings/{holding_id}", status_code=204)
+@app.delete("/api/portfolio/holdings/{holding_id}", status_code=204, include_in_schema=False)
 def delete_holding(holding_id: int):
-    owner_id = _oid()
-    with SessionLocal() as db:
-        h = db.get(Holding, holding_id)
-        if not h or h.owner_id != owner_id:
-            raise HTTPException(404, "holding not found")
-        db.delete(h)
-        db.add(AuditLog(owner_id=owner_id, actor="user", action="holding.delete",
-                        payload={"id": holding_id}))
-        db.commit()
+    raise HTTPException(
+        410, "manual holdings are retired: the chain is the source of truth — "
+             "POST /api/wallet/sync to read real balances")
 
 
 # ---------- Phase 4: allocation, drift, rebalancing proposals ----------
@@ -268,16 +241,101 @@ def delete_holding(holding_id: int):
 @app.get("/api/allocation/drift")
 def get_drift():
     with SessionLocal() as db:
-        positions = portfolio.load_positions(db, owner_id=_oid())
-        return {"drift": allocation.drift(positions),
-                "targets": allocation.TARGETS, "band": allocation.BAND}
+        owner_id = _oid()
+        targets = policy.targets(db, owner_id)
+        band = policy.band(db, owner_id)
+        positions = portfolio.load_positions(db, owner_id=owner_id)
+        return {"drift": allocation.drift(positions, targets=targets, band=band),
+                "targets": targets, "band": band}
 
 
 @app.get("/api/allocation/plan")
 def get_plan():
     with SessionLocal() as db:
-        positions = portfolio.load_positions(db, owner_id=_oid())
-        return allocation.plan(positions, portfolio.universe_rows())
+        owner_id = _oid()
+        positions = portfolio.load_positions(db, owner_id=owner_id)
+        return allocation.plan(positions, portfolio.universe_rows(),
+                               targets=policy.targets(db, owner_id),
+                               band=policy.band(db, owner_id))
+
+
+@app.get("/api/policy")
+def get_policy():
+    """This book's targets, rebalance band, risk limits and webhook."""
+    with SessionLocal() as db:
+        return policy.summarize(db, _oid())
+
+
+@app.put("/api/policy/targets")
+def put_policy_targets(body: PolicyTargetsIn):
+    with SessionLocal() as db:
+        try:
+            return policy.set_targets(db, _oid(), body.targets, body.band)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+
+@app.put("/api/policy/risk")
+def put_policy_risk(body: PolicyRiskIn):
+    with SessionLocal() as db:
+        try:
+            return {"risk": policy.set_risk(db, _oid(), body.risk)}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+
+@app.put("/api/policy/notify")
+def put_policy_notify(body: PolicyNotifyIn):
+    with SessionLocal() as db:
+        try:
+            url = policy.set_webhook(db, _oid(), body.webhook_url)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"webhook_url": url}
+
+
+@app.get("/api/performance")
+def get_performance():
+    """Cost basis, realized and unrealized P&L for this book."""
+    with SessionLocal() as db:
+        return performance.report(db, _oid())
+
+
+@app.get("/api/orders")
+def list_standing_orders():
+    with SessionLocal() as db:
+        return {"orders": standing_orders.list_orders(db, _oid())}
+
+
+@app.post("/api/orders", status_code=201)
+def create_standing_order(body: StandingOrderIn):
+    with SessionLocal() as db:
+        try:
+            row = standing_orders.create(
+                db, _oid(), body.kind, body.symbol, body.notional_usd,
+                body.quantity, body.trigger_price, body.interval_days, body.book)
+        except (standing_orders.OrderError, trading.TradeError) as e:
+            raise HTTPException(400, str(e))
+        return standing_orders._as_dict(row)
+
+
+@app.delete("/api/orders/{order_id}", status_code=200)
+def cancel_standing_order(order_id: int):
+    with SessionLocal() as db:
+        try:
+            return standing_orders.cancel(db, _oid(), order_id)
+        except standing_orders.OrderError as e:
+            raise HTTPException(400, str(e))
+
+
+@app.post("/api/orders/run")
+def run_standing_orders():
+    """Check every active order against the reference price and file proposals
+    for the ones that trigger. Run this from the app or a scheduled job."""
+    owner_id = _oid()
+    address = _wallet_address()
+    with SessionLocal() as db:
+        return standing_orders.evaluate(db, owner_id, address)
 
 
 @app.post("/api/proposals", status_code=201)
@@ -285,15 +343,20 @@ def create_proposal():
     """Generate a rebalance proposal (drift + trade plan) pending approval."""
     owner_id = _oid()
     with SessionLocal() as db:
+        targets = policy.targets(db, owner_id)
+        band = policy.band(db, owner_id)
         positions = portfolio.load_positions(db, owner_id=owner_id)
-        drift_rows = allocation.drift(positions)
-        plan = allocation.plan(positions, portfolio.universe_rows())
+        drift_rows = allocation.drift(positions, targets=targets, band=band)
+        plan = allocation.plan(positions, portfolio.universe_rows(),
+                               targets=targets, band=band)
         row = ProposalRow(owner_id=owner_id, drift_payload={"rows": drift_rows},
                           plan_payload=plan, status="pending")
         db.add(row)
         db.add(AuditLog(owner_id=owner_id, actor="allocation_engine", action="proposal.created",
                         payload={"orders": len(plan["orders"])}))
         db.commit()
+        notify.notify(db, owner_id, "proposal.created",
+                      {"proposal_id": row.id, "orders": len(plan["orders"])})
         return {"id": row.id, "status": row.status, "orders": plan["orders"],
                 "net_cash_usd": plan.get("net_cash_usd"), "created_at": row.created_at}
 
@@ -449,7 +512,7 @@ def decision_history(limit: int = Query(default=100, ge=1, le=500)):
     owner_id = _oid()
     with SessionLocal() as db:
         events: list[dict] = []
-        for r in db.query(DecisionRow).order_by(DecisionRow.id.desc()).limit(limit).all():
+        for r in db.query(DecisionRow).order_by(DecisionRow.id.desc()).limit(min(limit, DECISIONS_DEFAULT_LIMIT)).all():
             events.append({
                 "kind": "cio_decision", "id": r.id, "run_id": r.run_id,
                 "symbol": r.symbol, "verdict": r.verdict, "action": r.action,
@@ -639,7 +702,7 @@ def get_run_decision(run_id: int):
 
 
 @app.get("/api/decisions")
-def list_decisions(limit: int = Query(default=50, ge=1, le=200)):
+def list_decisions(limit: int = Query(default=DECISIONS_DEFAULT_LIMIT, ge=1, le=200)):
     with SessionLocal() as db:
         rows = (
             db.query(DecisionRow)
@@ -699,11 +762,9 @@ def whoami():
     owner_id = auth.owner()
     if owner_id < 1:
         return {"personal_key": False, "owner_id": owner_id,
-                "note": ("anonymous MCP caller: research only — tell the agent "
-                         "your Base wallet address to use your own book"
-                         if owner_id < 0 else
-                         "no key or wallet on this request: the legacy shared "
-                         "demo book, not a personal book")}
+                "note": "no identity on this request: research only — send a "
+                        "Base wallet address (X-Wallet-Address / wallet) or a "
+                        "personal key to use your own book"}
     with SessionLocal() as db:
         row = db.get(ApiKey, owner_id)
     if row.wallet_address:
@@ -840,7 +901,8 @@ def wallet_trade(body: TradeIn):
         try:
             out = trading.trade(db, owner_id, body.side,
                                 body.symbol or body.asset_address or "", address,
-                                body.notional_usd, body.quantity, body.book)
+                                body.notional_usd, body.quantity, body.book,
+                                allow_stale=body.allow_stale)
         except trading.TradeError as e:
             raise HTTPException(400, str(e))
     return {**out, "balance_sync": sync_note}

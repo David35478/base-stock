@@ -14,7 +14,7 @@ from .db import engine
 log = logging.getLogger(__name__)
 
 _STATEMENTS = [
-    # owner_id: 0 = the legacy shared demo book, >0 = a personal API key
+    # owner_id: >0 = a personal key / wallet book; 0 is a pre-tenancy row
     "ALTER TABLE holdings ADD COLUMN IF NOT EXISTS owner_id INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE rebalance_proposals ADD COLUMN IF NOT EXISTS owner_id INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE wallet_accounts ADD COLUMN IF NOT EXISTS owner_id INTEGER NOT NULL DEFAULT 0",
@@ -35,6 +35,9 @@ _STATEMENTS = [
     "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS wallet_address VARCHAR(64)",
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_api_keys_wallet_address "
     "ON api_keys (wallet_address) WHERE wallet_address IS NOT NULL",
+    # Slippage carried into every prepared swap leg.
+    "ALTER TABLE execution_legs ADD COLUMN IF NOT EXISTS min_out_base_units BIGINT",
+    "ALTER TABLE execution_legs ADD COLUMN IF NOT EXISTS slippage_bps NUMERIC(8, 2)",
 ]
 
 

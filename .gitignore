@@ -5,3 +5,7 @@ web/node_modules/
 
 # Added by ML AI Code: build output and caches
 .pytest_cache/
+
+__pycache__/
+*.pyc
+web/tsconfig.tsbuildinfo

@@ -1,7 +1,10 @@
-"""Seed the SIMULATED demo portfolio: python -m app.seed"""
+"""Seed a SIMULATED demo portfolio for one wallet: python -m app.seed 0xWALLET"""
+
+import sys
 
 from sqlalchemy.orm import Session
 
+from .auth import wallet_owner
 from .db import Base, SessionLocal, engine
 from .models import Asset, AuditLog, Holding
 from .providers import SnapshotProvider
@@ -18,11 +21,12 @@ DEMO: list[tuple[str, str | None, float]] = [
 ]
 
 
-def main():
+def main(wallet: str):
     Base.metadata.create_all(engine)
     db: Session = SessionLocal()
     try:
-        if db.query(Holding).count() == 0:
+        owner_id = wallet_owner(db, wallet).id
+        if db.query(Holding).filter(Holding.owner_id == owner_id).count() == 0:
             if db.query(Asset).count() == 0:
                 sync_assets(db)
             syms = {a.symbol: a.contract_address for a in db.query(Asset).all()}
@@ -31,11 +35,13 @@ def main():
                 if book != "cash" and not addr:
                     print(f"skip {sym}: not in synced assets")
                     continue
-                db.add(Holding(book=book, asset_address=addr, quantity=qty, label="demo"))
-            db.add(AuditLog(actor="system", action="portfolio.seed_demo",
+                db.add(Holding(owner_id=owner_id, book=book, asset_address=addr,
+                               quantity=qty, label="demo"))
+            db.add(AuditLog(owner_id=owner_id, actor="system",
+                            action="portfolio.seed_demo",
                             payload={"holdings": len(DEMO), "label": "SIMULATED / DEMO"}))
             db.commit()
-            print("seeded demo portfolio")
+            print(f"seeded demo portfolio for {wallet}")
         else:
             print("holdings already present; seed skipped")
     finally:
@@ -43,4 +49,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        sys.exit("usage: python -m app.seed 0xWALLET")
+    main(sys.argv[1])

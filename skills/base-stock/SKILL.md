@@ -19,12 +19,12 @@ One deployment serves everyone. No invitation, no admin, no shared secret:
   connected their Base wallet in their own LLM (Base wallet MCP), so that
   address is their identity: pass it as the `wallet` argument to any
   portfolio or wallet tool and it selects their portfolio, proposals and
-  tracked wallet — no key to copy. A personal API key from `register_key`
-  (or `POST /api/keys`) still works and owns its own separate book.
+  tracked wallet — no key to copy. A personal API key from `POST /api/keys`
+  still works and owns its own separate book.
 
 ## Install (once, per LLM client)
 
-The agent is an MCP server exposing 31 typed tools at
+The agent is an MCP server exposing 37 typed tools at
 
 ```
 https://base-stock-production.up.railway.app/mcp
@@ -50,12 +50,12 @@ wallet app / Base wallet MCP, e.g. *"my wallet is 0xAbC…123"*. The model passe
 it as `wallet` on every portfolio tool (`get_portfolio`, `sync_wallet`, …):
 that address is the key to their book. Same address, same book, on any device
 and any client; a different address is a different book. A first-time book is
-empty (404) until `add_holding` seeds it or `connect_wallet` + `sync_wallet`
-loads real on-chain balances.
+empty (404) until `connect_wallet` + `sync_wallet` loads real on-chain balances
+(or a seeded book is created server-side for that address).
 
-**Optional — a personal key instead of the address.** `register_key` returns
-`bsk_…` (shown once); reconnect with it so the portfolio tools act on that
-key's book, entirely separate from any wallet-keyed book:
+**Optional — a personal key instead of the address.** `POST /api/keys`
+returns `bsk_…` (shown once); reconnect with it so the portfolio tools act on
+that key's book, entirely separate from any wallet-keyed book:
 
 ```bash
 claude mcp remove base-stock
@@ -75,7 +75,7 @@ Any HTTP MCP client works the same way: URL above, either the `wallet`
 argument on the tool call or the headers `Authorization: Bearer <key>` /
 `X-API-Key: <key>` (a key wins over a wallet argument). On plain REST, the
 wallet is the `X-Wallet-Address` header or `?wallet=0x…` query parameter.
-Replacing a key is the same two-step: call `register_key` again, reconnect
+Replacing a key is the same two-step: mint one with `POST /api/keys`, reconnect
 with the new one.
 
 **Other model APIs (OpenAI/Anthropic function calling, LangGraph, your own
@@ -95,8 +95,9 @@ user's own book or `Authorization: Bearer bsk_…`. A new key is
 ```
 
 `claude mcp add base-stock -- python3 -m app.mcp_server` (run inside `api/`).
-Needs `DATABASE_URL`; without `BASE_STOCK_API_KEY` it works on the shared
-demo book. `python3 -m app.schema` brings the database up to date.
+Needs `DATABASE_URL`. Without `BASE_STOCK_API_KEY`, research tools work and
+portfolio tools use the `wallet` argument; there is no shared or demo book.
+`python3 -m app.schema` brings the database up to date.
 
 The API needs `DATABASE_URL` (Postgres). Model keys, when used for live
 research, come from the server environment (`OPENAI_API_KEY` or
@@ -114,8 +115,7 @@ research, come from the server environment (`OPENAI_API_KEY` or
 4. **Portfolio** — `get_portfolio`, `get_drift`, `get_allocation_plan` show
    the caller's book, drift vs targets and the deterministic trade plan: pass
    `wallet` = the user's Base wallet address. A brand-new book is empty (404):
-   `add_holding` seeds it, `connect_wallet` + `sync_wallet` loads real on-chain
-   balances.
+   `connect_wallet` + `sync_wallet` loads real on-chain balances.
 5. **Propose** — `create_proposal` files a PENDING rebalance proposal.
    Nothing moves until approved.
 6. **Buy or sell** — `buy_stock(symbol, notional_usd, wallet)` or
@@ -141,11 +141,14 @@ The manager never signs. Buys and sells run as three deterministic steps:
    ```json
    {"leg_id": 12, "side": "buy", "symbol": "NVDAc",
     "wallet_address": "0x…", "from_token": "0x8335…", "to_token": "0xb200…",
-    "from_amount": "50000000", "network": "base"}
+    "from_amount": "50000000", "min_out": "48350000", "slippage_bps": 50,
+    "network": "base"}
    ```
 
    Call the user's wallet MCP `swap` tool once per leg with exactly those
-   fields (`from_amount` is base units: USDC has 6 decimals, stocks 8).
+   fields (`from_amount` is base units: USDC has 6 decimals, stocks 8) and
+   pass `min_out` as the swap's minimum received — the quote is only valid
+   down to that floor, `slippage_bps` is the tolerance it encodes.
    Buys spend an exact USDC amount; sells spend an exact token quantity.
    Sells come first: they fund the buys. The user approves each swap in their
    wallet — that signature is the real approval.
@@ -176,6 +179,28 @@ If the deployment has `WALLET_MCP_URL` configured, `approve_proposal(id,
 mode="wallet")` can route the approved plan through Coinbase Wallet MCP
 server-side — the user's wallet still signs every swap, and a failed leg
 stops the run with the proposal left pending.
+
+## Policy and limits (per book)
+
+Each wallet's book has its own policy; read it with `get_policy(wallet)`.
+
+- `set_targets(targets, wallet, band)` — weights per book
+  (`{"strategic": {"NVDAc": 0.4}, "tactical": {"AMDc": 0.5}, "cash": {}}`),
+  0–1 each and summing to at most 1.0, plus the rebalance band. Get the user's
+  confirmation before changing their policy.
+- `set_risk_limits(risk, wallet)` — `max_order_usd`, `max_daily_usd`,
+  `max_position_pct`; enforced before any order is sized.
+- `set_notifications(webhook_url, wallet)` — posts `proposal.created`,
+  `drift.breach` and `execution.*`.
+- `get_performance(wallet)` — cost basis, realized and unrealized P&L.
+- Standing orders: `create_standing_order(kind, symbol, wallet, …)` with
+  `limit_buy` (fires at or below `trigger_price`), `limit_sell` (at or above)
+  or `dca_buy` (every `interval_days`); `list_standing_orders`,
+  `cancel_standing_order`, `run_standing_orders` evaluate them now. A trigger
+  files a normal pending proposal — the wallet still signs.
+
+A reference price older than the deployment's `MAX_PRICE_AGE_MINUTES` is
+refused; pass `allow_stale: true` only when the user explicitly accepts it.
 
 ## Automation
 

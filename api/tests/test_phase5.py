@@ -9,7 +9,15 @@ from app.models import AgentRun, AuditLog, DecisionRow, ProposalRow
 
 
 def test_history_includes_decisions_proposals_and_audit():
-    c = TestClient(app)
+    c = TestClient(app, headers={"X-Wallet-Address": "0x" + "e6" * 20})
+    # history is per owner: this wallet needs at least one audit event
+    from app import auth
+    from app.db import SessionLocal
+    from app.models import AuditLog
+    with SessionLocal() as db:
+        owner_id = auth.wallet_owner(db, "0x" + "e6" * 20)
+        db.add(AuditLog(owner_id=owner_id, actor="test", action="test.seed"))
+        db.commit()
     r = c.get("/api/history")
     assert r.status_code == 200, r.text
     events = r.json()
@@ -25,7 +33,7 @@ def test_history_includes_decisions_proposals_and_audit():
 
 
 def test_agent_activity_stats_shape():
-    c = TestClient(app)
+    c = TestClient(app, headers={"X-Wallet-Address": "0x" + "e6" * 20})
     r = c.get("/api/agents/activity")
     assert r.status_code == 200, r.text
     stats = r.json()
@@ -38,7 +46,7 @@ def test_agent_activity_stats_shape():
 
 
 def test_health_reports_db_and_runs():
-    c = TestClient(app)
+    c = TestClient(app, headers={"X-Wallet-Address": "0x" + "e6" * 20})
     r = c.get("/api/health")
     assert r.status_code == 200
     body = r.json()
@@ -49,7 +57,7 @@ def test_health_reports_db_and_runs():
 
 
 def test_history_and_decision_tables_agree():
-    c = TestClient(app)
+    c = TestClient(app, headers={"X-Wallet-Address": "0x" + "e6" * 20})
     decisions = c.get("/api/decisions").json()
     history = c.get("/api/history").json()
     hist_dec = [e for e in history if e["kind"] == "cio_decision"]

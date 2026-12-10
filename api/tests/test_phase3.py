@@ -110,7 +110,7 @@ def test_cio_respects_risk_block_and_scores_evidence():
 
 
 def test_full_run_records_decision_and_audit(nvdac_reports):
-    c = TestClient(app)
+    c = TestClient(app, headers={"X-Wallet-Address": "0x" + "e3" * 20})
     with SessionLocal() as db:
         from app.models import Asset
         a = db.scalars(select(Asset).where(Asset.symbol == "NVDAc")).first()

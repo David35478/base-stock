@@ -21,11 +21,12 @@ the wallet itself refuses a swap it cannot fund.
 """
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
-from . import allocation, portfolio, wallet
+from . import allocation, notify, performance, policy, portfolio, wallet
+from .config import MAX_PRICE_AGE_MINUTES, SLIPPAGE_BPS
 from .models import Asset, AuditLog, ExecutionLeg, Holding, ProposalRow, WalletAccount
 
 USDC = wallet.USDC_BASE
@@ -46,12 +47,16 @@ def _universe() -> dict[str, dict]:
             if isinstance(r, dict) and r.get("address")}
 
 
-def resolve(db: Session, query: str) -> dict:
+def resolve(db: Session, query: str, allow_stale: bool = False) -> dict:
     """The tradable asset behind a ticker or contract address.
 
     Resolution runs against the shipped discovery snapshot (ticker, address,
     decimals, reference price, pool depth), falling back to the synced asset
     table for an address the snapshot does not carry.
+
+    The price carries its age. A price older than `MAX_PRICE_AGE_MINUTES` is
+    refused unless the caller opts in with `allow_stale=True`, because sizing a
+    trade on a stale snapshot sizes the wrong quantity.
     """
     q = (query or "").strip()
     if not q:
@@ -88,9 +93,19 @@ def resolve(db: Session, query: str) -> dict:
         price = prices.get(row["address"].lower())
     if not price or float(price) <= 0:
         raise TradeError(f"no reference price for {row['ticker']}; refusing to size a trade")
+    age = portfolio.snapshot_age_minutes()
+    stale = (MAX_PRICE_AGE_MINUTES > 0 and age is not None
+             and age > MAX_PRICE_AGE_MINUTES)
+    if stale and not allow_stale:
+        raise TradeError(
+            f"reference price for {row['ticker']} is {age / 60:.1f}h old "
+            f"(limit {MAX_PRICE_AGE_MINUTES / 60:.1f}h); refresh the discovery snapshot "
+            "or pass allow_stale=true to size on it deliberately")
     return {"address": row["address"], "symbol": row["ticker"],
             "decimals": int(row["decimals"]), "price": float(price),
-            "liquidity_usd": row.get("pool_liquidity_usd")}
+            "liquidity_usd": row.get("pool_liquidity_usd"),
+            "price_age_minutes": None if age is None else round(age, 1),
+            "price_stale": bool(stale)}
 
 
 def _wallet_holdings(db: Session, owner_id: int) -> tuple[dict[str, float], float, bool]:
@@ -130,9 +145,10 @@ def try_sync(db: Session, owner_id: int, address: str) -> dict:
 
 def size_order(db: Session, owner_id: int, side: str, query: str,
                notional_usd: float | None = None, quantity: float | None = None,
-               book: str = "strategic") -> dict:
+               book: str = "strategic", allow_stale: bool = False) -> dict:
     """One deterministic order: quantity = notional / reference price, checked
-    against the synced wallet balance. No model arithmetic enters here."""
+    against the synced wallet balance and the owner's risk limits. No model
+    arithmetic enters here."""
     side = (side or "").strip().lower()
     if side not in SIDES:
         raise TradeError("side must be 'buy' or 'sell'")
@@ -147,7 +163,7 @@ def size_order(db: Session, owner_id: int, side: str, query: str,
     if side == "buy" and quantity is not None:
         raise TradeError("a buy is sized in dollars: give notional_usd")
 
-    asset = resolve(db, query)
+    asset = resolve(db, query, allow_stale=allow_stale)
     if quantity is None:
         notional = float(notional_usd)
         qty = notional / asset["price"]
@@ -155,6 +171,19 @@ def size_order(db: Session, owner_id: int, side: str, query: str,
         qty = float(quantity)
         notional = qty * asset["price"]
 
+    limits = policy.risk(db, owner_id)
+    if notional > limits["max_order_usd"] + 1e-9:
+        raise TradeError(
+            f"${notional:.2f} exceeds the ${limits['max_order_usd']:.2f} "
+            "single-order limit; split the trade or raise risk.max_order_usd")
+    traded_today = _traded_last_24h(db, owner_id)
+    if traded_today + notional > limits["max_daily_usd"] + 1e-9:
+        raise TradeError(
+            f"${notional:.2f} would bring 24h turnover to "
+            f"${traded_today + notional:.2f}, over the ${limits['max_daily_usd']:.2f} "
+            "daily limit")
+
+    # Affordability first: an unfundable order is refused before policy caps.
     held, usdc, synced = _wallet_holdings(db, owner_id)
     available = held.get(asset["address"].lower(), 0.0)
     check = None
@@ -170,15 +199,49 @@ def size_order(db: Session, owner_id: int, side: str, query: str,
         check = ("no synced wallet balance on record: the funds check was skipped; "
                  "the wallet refuses a swap it cannot fund")
 
+    if side == "buy":
+        _check_position_cap(db, owner_id, asset["address"].lower(), notional,
+                            limits["max_position_pct"])
+
     return {
         "book": book, "symbol": asset["symbol"],
         "asset_address": asset["address"], "side": side,
         "quantity": round(qty, 10), "notional_usd": round(notional, 2),
         "reference_price": asset["price"],
+        "price_age_minutes": asset.get("price_age_minutes"),
+        "price_stale": asset.get("price_stale", False),
         "est_impact_bps": allocation.est_impact_bps(notional, asset["liquidity_usd"]),
         "reason": f"user {side} at reference price ${asset['price']:.2f}; not a quote",
         "balance_check": check,
     }
+
+
+def _traded_last_24h(db: Session, owner_id: int) -> float:
+    """Traded notional over the last 24 hours, from prepared execution legs."""
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    rows = (db.query(ExecutionLeg.notional_usd_estimate)
+              .join(ProposalRow, ProposalRow.id == ExecutionLeg.proposal_id)
+              .filter(ProposalRow.owner_id == owner_id,
+                      ExecutionLeg.created_at >= since,
+                      ExecutionLeg.status != "failed").all())
+    return sum(float(r[0] or 0) for r in rows)
+
+
+def _check_position_cap(db: Session, owner_id: int, address: str, notional: float,
+                        max_pct: float) -> None:
+    """A buy must not push one asset past `max_pct` of the whole book."""
+    positions = portfolio.load_positions(db, owner_id)
+    current = sum(float(p.quantity) * float(p.reference_price or 0)
+                  for p in positions
+                  if (p.asset_address or "").lower() == address)
+    total = sum(float(p.quantity) * float(p.reference_price or 0) for p in positions)
+    if total <= 0:
+        return
+    if current + notional > total * max_pct + 1e-6:
+        raise TradeError(
+            f"this buy would put {current + notional:.2f} of {total:.2f} "
+            f"({(current + notional) / total:.0%}) in one asset, over the "
+            f"{max_pct:.0%} position cap")
 
 
 def _decimals(db: Session, address: str) -> int:
@@ -217,11 +280,18 @@ def prepare(db: Session, proposal: ProposalRow, wallet_address: str) -> list[Exe
             from_token, to_token = USDC, addr
         if amount <= 0:
             raise TradeError(f"order for {o.get('symbol')} rounds to zero base units")
+        decimals = _decimals(db, addr)
+        if o["side"] == "sell":
+            expected_out = int(round(float(o["notional_usd"]) * 10 ** USDC_DECIMALS))
+        else:
+            expected_out = int(round(float(o["quantity"]) * 10 ** decimals))
+        min_out = int(expected_out * (1 - SLIPPAGE_BPS / 10_000)) if expected_out else None
         legs.append(ExecutionLeg(
             proposal_id=proposal.id, symbol=o.get("symbol"),
             book=o.get("book") or "strategic",
             side=o["side"], from_token=from_token, to_token=to_token,
             from_amount_base_units=amount,
+            min_out_base_units=min_out, slippage_bps=SLIPPAGE_BPS,
             notional_usd_estimate=float(o["notional_usd"]), status="pending"))
     db.add_all(legs)
     db.add(AuditLog(owner_id=proposal.owner_id, actor="execution",
@@ -241,6 +311,8 @@ def swaps(legs: list[ExecutionLeg], wallet_address: str) -> list[dict]:
         "wallet_address": (wallet_address or "").lower(),
         "from_token": l.from_token, "to_token": l.to_token,
         "from_amount": str(l.from_amount_base_units),
+        "min_out": None if l.min_out_base_units is None else str(l.min_out_base_units),
+        "slippage_bps": None if l.slippage_bps is None else float(l.slippage_bps),
         "network": "base",
         "notional_usd_estimate": float(l.notional_usd_estimate),
         "status": l.status,
@@ -257,6 +329,7 @@ def record(db: Session, proposal: ProposalRow, results: list[dict],
         raise TradeError("nothing has been prepared for this proposal")
     if not results:
         raise TradeError("give at least one leg result")
+    before = {l.id: l.status for l in legs.values()}
     for rep in results:
         try:
             leg_id = int(rep.get("leg_id"))
@@ -288,7 +361,14 @@ def record(db: Session, proposal: ProposalRow, results: list[dict],
                     action="execution.recorded",
                     payload={"proposal_id": proposal.id, "status": proposal.status,
                              "legs": len(statuses)}))
+    newly = [l for l in legs.values()
+             if l.status == "confirmed" and before.get(l.id) != "confirmed"]
+    if newly:
+        performance.record_confirmed(db, proposal, newly)
     db.commit()
+    if proposal.status in ("executed", "execution_partial", "execution_failed"):
+        notify.notify(db, proposal.owner_id, "execution." + proposal.status,
+                      {"proposal_id": proposal.id})
     return {"proposal_id": proposal.id, "status": proposal.status,
             "legs": swaps(list(legs.values()),
                           wallet_address or proposal.plan_payload.get("wallet", ""))}
@@ -309,14 +389,20 @@ def _new_proposal(db: Session, owner_id: int, orders: list[dict], plan_extra: di
                              "trigger": plan_extra.get("trigger", "trade")}))
     db.commit()
     db.refresh(row)
+    notify.notify(db, owner_id, "proposal.created",
+                  {"proposal_id": row.id, "kind": plan_extra.get("kind"),
+                   "trigger": plan_extra.get("trigger", "trade"),
+                   "orders": len(orders)})
     return row
 
 
 def trade(db: Session, owner_id: int, side: str, query: str,
           wallet_address: str = "", notional_usd: float | None = None,
-          quantity: float | None = None, book: str = "strategic") -> dict:
+          quantity: float | None = None, book: str = "strategic",
+          allow_stale: bool = False) -> dict:
     """Size one order, file a pending proposal and prepare the swap legs."""
-    order = size_order(db, owner_id, side, query, notional_usd, quantity, book)
+    order = size_order(db, owner_id, side, query, notional_usd, quantity, book,
+                       allow_stale=allow_stale)
     proposal = _new_proposal(
         db, owner_id, [order],
         {"kind": "trade",
@@ -331,13 +417,45 @@ def trade(db: Session, owner_id: int, side: str, query: str,
                      "status and tx hash")}
 
 
+def cap_orders(orders: list[dict], max_order_usd: float) -> tuple[list[dict], list[dict]]:
+    """Trim planned orders to the single-order limit, dropping the dust.
+
+    A rebalance can plan a large leg; rather than refuse the whole pass, cap it
+    and say so. Orders below the minimum trade after capping are skipped.
+    """
+    kept: list[dict] = []
+    trimmed: list[dict] = []
+    for o in orders:
+        notional = float(o.get("notional_usd") or 0)
+        if notional <= max_order_usd + 1e-9:
+            kept.append(o)
+            continue
+        scale = max_order_usd / notional
+        capped = {**o, "notional_usd": round(max_order_usd, 2),
+                  "quantity": round(float(o.get("quantity") or 0) * scale, 10),
+                  "reason": (o.get("reason", "") +
+                             f" [capped to ${max_order_usd:.0f} single-order limit]")}
+        trimmed.append({"symbol": o.get("symbol"), "side": o.get("side"),
+                        "from": notional, "to": capped["notional_usd"]})
+        if capped["notional_usd"] >= MIN_TRADE_USD and capped["quantity"] > 0:
+            kept.append(capped)
+    return kept, trimmed
+
+
 def rebalance(db: Session, owner_id: int, wallet_address: str = "") -> dict:
-    """One rebalancing pass on the user's own book: plan, file a pending
-    proposal and prepare every swap leg. Nothing moves until the wallet signs."""
+    """One rebalancing pass on the user's own book: plan against that owner's
+    targets and risk limits, file a pending proposal and prepare every swap leg.
+    Nothing moves until the wallet signs."""
     positions = portfolio.load_positions(db, owner_id=owner_id)
-    drift_rows = allocation.drift(positions)
-    plan = allocation.plan(positions, portfolio.universe_rows())
-    orders = plan.get("orders", [])
+    targets = policy.targets(db, owner_id)
+    band = policy.band(db, owner_id)
+    limits = policy.risk(db, owner_id)
+    drift_rows = allocation.drift(positions, targets=targets, band=band)
+    plan = allocation.plan(positions, portfolio.universe_rows(),
+                           targets=targets, band=band)
+    orders, trimmed = cap_orders(plan.get("orders", []), limits["max_order_usd"])
+    if trimmed:
+        plan = {**plan, "trimmed": trimmed}
     if not orders:
         return {"action": "none", "status": "within_band",
                 "drift": drift_rows, "plan": plan,

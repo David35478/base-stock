@@ -12,7 +12,7 @@ from app.db import SessionLocal
 from app.main import app
 from app.models import Asset, AuditLog, Holding, ProposalRow, WalletAccount
 
-client = TestClient(app)
+client = TestClient(app, headers={"X-Wallet-Address": "0x" + "ac" * 20})
 
 
 @pytest.fixture(autouse=True)

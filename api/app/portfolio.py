@@ -1,6 +1,8 @@
 """Portfolio position loading shared by the API and the agent graph."""
 
 import json
+import os
+import time
 
 from sqlalchemy.orm import Session
 
@@ -8,6 +10,18 @@ from . import calc
 from .auth import owner
 from .config import UNIVERSE_PATH
 from .models import Asset, Holding
+
+
+def snapshot_age_minutes() -> float | None:
+    """How old the discovery snapshot on disk is, in minutes.
+
+    The price a trade is sized against comes from this file, so its age is the
+    price's age. `None` means the file is missing.
+    """
+    try:
+        return max(0.0, (time.time() - os.path.getmtime(UNIVERSE_PATH)) / 60.0)
+    except OSError:
+        return None
 
 
 def reference_prices() -> tuple[dict[str, float], str, str]:

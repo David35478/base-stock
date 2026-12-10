@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from . import allocation, portfolio, wallet
+from . import allocation, notify, policy, portfolio, standing_orders, trading, wallet
 from .agents import graph as research_graph
 from .db import SessionLocal
 from .models import Asset, AuditLog, ProposalRow, WalletAccount
@@ -52,16 +52,28 @@ def scan_once(db: Session, owner_id: int = 0) -> dict:
         return {"synced": result, "action": "none: pending proposal awaiting approval"}
 
     positions = portfolio.load_positions(db, owner_id=owner_id)
-    drift_rows = allocation.drift(positions)
+    targets = policy.targets(db, owner_id)
+    band = policy.band(db, owner_id)
+    drift_rows = allocation.drift(positions, targets=targets, band=band)
     drifted = [r for r in drift_rows if r.get("drifted")]
     if not drifted:
         db.add(AuditLog(owner_id=owner_id, actor="autopilot", action="scan.no_action",
                         payload={"reason": "allocation within band"}))
         db.commit()
+        notify.notify(db, owner_id, "drift.none", {"symbols": []})
         return {"synced": result, "action": "none: within band"}
 
-    plan = allocation.plan(positions, portfolio.universe_rows())
-    if plan.get("orders"):
+    notify.notify(db, owner_id, "drift.breach", {
+        "symbols": [r.get("symbol") for r in drifted],
+        "worst_gap": max(abs(r.get("gap") or 0.0) for r in drifted)})
+
+    limits = policy.risk(db, owner_id)
+    plan = allocation.plan(positions, portfolio.universe_rows(),
+                           targets=targets, band=band)
+    orders, trimmed = trading.cap_orders(plan.get("orders", []), limits["max_order_usd"])
+    if trimmed:
+        plan = {**plan, "orders": orders, "trimmed": trimmed}
+    if orders:
         big = max(drifted, key=lambda r: abs(r.get("gap") or 0.0))
         sym = big.get("symbol")
         addr = None

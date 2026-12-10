@@ -115,7 +115,7 @@ def test_run_is_checkpointed_and_resumable(nvdac_address):
 
 
 def test_api_research_endpoints(nvdac_address):
-    c = TestClient(app)
+    c = TestClient(app, headers={"X-Wallet-Address": "0x" + "e4" * 20})
     agents = c.get("/api/research/agents")
     assert agents.status_code == 200
     assert {a["name"] for a in agents.json()["agents"]} == set(NODES)

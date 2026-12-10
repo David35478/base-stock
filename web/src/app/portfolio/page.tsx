@@ -1,67 +1,43 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Skeleton, ErrorBox } from "../components";
-import { pct, usd, type Holding, type Portfolio } from "@/lib/api";
+import { useState } from "react";
+import { ErrorBox, Skeleton, useApi } from "../components";
+import { authHeaders, pct, usd, type Holding, type Portfolio } from "@/lib/api";
 
 const API = ""; // same-origin: proxied to the FastAPI service by /api/[...path]
 
+const EMPTY_PORTFOLIO: Portfolio = {
+  label: "SIMULATED",
+  total_value_usd: 0,
+  unpriced_positions: 0,
+  allocation_usd: {},
+  weights: {},
+  holdings: [],
+};
+
 export default function PortfolioPage() {
-  const [pf, setPf] = useState<Portfolio | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [form, setForm] = useState({ book: "strategic", symbol: "", quantity: "" });
-  const [assets, setAssets] = useState<{ symbol: string; contract_address: string }[]>([]);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const { data, error, loading } = useApi<Portfolio>("/api/portfolio", refreshKey);
+  const pf = data ?? EMPTY_PORTFOLIO;
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
-  function load() {
-    setLoading(true);
-    Promise.all([
-      fetch(`${API}/api/portfolio`, { cache: "no-store" }),
-      fetch(`${API}/api/assets`, { cache: "no-store" }),
-    ])
-      .then(async ([p, a]) => {
-        if (!p.ok || !a.ok) throw new Error(`${p.status}/${a.status}`);
-        setPf(await p.json());
-        setAssets(await a.json());
-        setError(null);
-      })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : "request failed"))
-      .finally(() => setLoading(false));
-  }
-
-  useEffect(load, []);
-
-  async function addHolding() {
-    const asset = assets.find((a) => a.symbol === form.symbol);
-    if (form.book !== "cash" && !asset) return;
+  async function syncWallet() {
     setBusy(true);
+    setNotice(null);
+    setSyncError(null);
     try {
-      const res = await fetch(`${API}/api/portfolio/holdings`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          book: form.book,
-          asset_address: form.book === "cash" ? null : asset!.contract_address,
-          quantity: Number(form.quantity),
-        }),
-      });
-      if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-      setForm({ ...form, symbol: "", quantity: "" });
-      load();
+      const res = await fetch(`${API}/api/wallet/sync`,
+        { method: "POST", headers: await authHeaders() });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail ?? String(res.status));
+      }
+      setNotice("Balances synced from your Base wallet.");
+      setRefreshKey((k) => k + 1);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "add failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function removeHolding(id: number) {
-    setBusy(true);
-    try {
-      const res = await fetch(`${API}/api/portfolio/holdings/${id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error(String(res.status));
-      load();
+      setSyncError(e instanceof Error ? e.message : "sync failed");
     } finally {
       setBusy(false);
     }
@@ -70,17 +46,20 @@ export default function PortfolioPage() {
   return (
     <div className="space-y-4">
       <header>
-        <p className="text-[10px] uppercase tracking-widest text-muted">Portfolio · Simulated</p>
+        <p className="text-[10px] uppercase tracking-widest text-muted">
+          Portfolio · {pf.label}
+        </p>
         <h1 className="mt-1 text-2xl font-bold tracking-tight text-heading">
           Strategic &amp; tactical books
         </h1>
         <p className="mt-1 text-xs text-muted">
-          {pf?.label ?? "SIMULATED / DEMO"} — quantities persist in Postgres; values use labeled
-          reference prices.
+          {pf?.label ?? "SIMULATED"} — holdings come from your connected Base wallet;
+          values use labeled reference prices.
         </p>
       </header>
 
-      {error ? <ErrorBox message={error} onRetry={load} /> : loading ? <Skeleton rows={6} /> : pf ? (
+      {error ? <ErrorBox message={error} onRetry={() => setRefreshKey((k) => k + 1)} />
+        : loading ? <Skeleton rows={6} /> : (
         <>
           <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
             {(["strategic", "tactical", "cash"] as const).map((b) => (
@@ -111,26 +90,22 @@ export default function PortfolioPage() {
                   <th className="px-3 py-2">Symbol</th>
                   <th className="px-3 py-2 text-right">Quantity</th>
                   <th className="px-3 py-2 text-right">Value</th>
-                  <th className="px-3 py-2"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
+                {pf.holdings.length === 0 ? (
+                  <tr className="border-t border-border/60">
+                    <td colSpan={4} className="px-3 py-6 text-center text-muted">
+                      No holdings yet — connect your wallet and sync on-chain balances.
+                    </td>
+                  </tr>
+                ) : null}
                 {pf.holdings.map((h: Holding) => (
                   <tr key={h.id} className="border-t border-border/60">
                     <td className="px-3 py-2 capitalize">{h.book}</td>
                     <td className="px-3 py-2 text-heading">{h.symbol ?? "USDC"}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{h.quantity.toLocaleString()}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{usd(h.value_usd)}</td>
-                    <td className="px-3 py-2 text-right">
-                      <button
-                        onClick={() => removeHolding(h.id)}
-                        disabled={busy}
-                        aria-label={`Remove ${h.symbol ?? "cash"} holding`}
-                        className="min-h-11 rounded-sm border border-border px-3 text-[11px] text-danger hover:bg-danger/10 disabled:opacity-50"
-                      >
-                        Remove
-                      </button>
-                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -138,57 +113,23 @@ export default function PortfolioPage() {
           </section>
 
           <section className="rounded-md border border-border bg-surface p-4 shadow-1">
-            <h2 className="text-sm font-bold text-heading">Add holding</h2>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <label className="sr-only" htmlFor="book">Book</label>
-              <select
-                id="book"
-                value={form.book}
-                onChange={(e) => setForm({ ...form, book: e.target.value, symbol: "" })}
-                className="min-h-11 rounded-sm border border-border bg-surface-2 px-3 text-xs"
-              >
-                <option value="strategic">strategic</option>
-                <option value="tactical">tactical</option>
-                <option value="cash">cash</option>
-              </select>
-              {form.book !== "cash" ? (
-                <>
-                  <label className="sr-only" htmlFor="sym">Asset</label>
-                  <select
-                    id="sym"
-                    value={form.symbol}
-                    onChange={(e) => setForm({ ...form, symbol: e.target.value })}
-                    className="min-h-11 flex-1 rounded-sm border border-border bg-surface-2 px-3 text-xs"
-                  >
-                    <option value="">Select asset…</option>
-                    {assets.slice(0, 200).map((a) => (
-                      <option key={a.contract_address} value={a.symbol}>{a.symbol}</option>
-                    ))}
-                  </select>
-                </>
-              ) : null}
-              <label className="sr-only" htmlFor="qty">Quantity</label>
-              <input
-                id="qty"
-                type="number"
-                min="0"
-                step="any"
-                value={form.quantity}
-                onChange={(e) => setForm({ ...form, quantity: e.target.value })}
-                placeholder="Quantity"
-                className="min-h-11 w-32 rounded-sm border border-border bg-surface-2 px-3 text-xs tabular-nums"
-              />
-              <button
-                onClick={addHolding}
-                disabled={busy || !form.quantity || (form.book !== "cash" && !form.symbol)}
-                className="min-h-11 rounded-sm bg-accent px-4 text-xs font-bold text-bg hover:opacity-90 active:translate-y-px disabled:opacity-40"
-              >
-                Add
-              </button>
-            </div>
+            <h2 className="text-sm font-bold text-heading">Balances</h2>
+            <p className="mt-1 text-xs text-muted">
+              The chain is the source of truth. Sync to replace the tracked book with
+              your live Base wallet balances.
+            </p>
+            {notice ? <p className="mt-2 text-xs text-accent">{notice}</p> : null}
+            {syncError ? <p className="mt-2 text-xs text-danger">{syncError}</p> : null}
+            <button
+              onClick={syncWallet}
+              disabled={busy}
+              className="mt-3 min-h-11 rounded-sm bg-accent px-4 text-xs font-bold text-bg hover:opacity-90 active:translate-y-px disabled:opacity-40"
+            >
+              {busy ? "Syncing…" : "Sync from wallet"}
+            </button>
           </section>
         </>
-      ) : null}
+      )}
     </div>
   );
 }

@@ -136,6 +136,8 @@ class ExecutionLeg(Base):
     from_token: Mapped[str] = mapped_column(String(64))
     to_token: Mapped[str] = mapped_column(String(64))
     from_amount_base_units: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    min_out_base_units: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    slippage_bps: Mapped[float | None] = mapped_column(Numeric(8, 2), nullable=True)
     notional_usd_estimate: Mapped[float] = mapped_column(Numeric(20, 2))
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|confirmed|failed
     tx_hash: Mapped[str | None] = mapped_column(String(80), nullable=True)
@@ -187,4 +189,70 @@ class AgentReportRow(Base):
     mode: Mapped[str] = mapped_column(String(16))
     data_quality: Mapped[str] = mapped_column(String(16))
     output: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OwnerPolicy(Base):
+    """Per-user policy: target weights, rebalance band, risk limits, webhook.
+
+    One row per owner, created on first write. A missing row means "use the
+    shipped defaults", so existing books keep working unchanged.
+    """
+
+    __tablename__ = "owner_policies"
+
+    owner_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    targets: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    band: Mapped[float | None] = mapped_column(Numeric(6, 4), nullable=True)
+    risk: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class CostBasis(Base):
+    """Average-cost book per owner and asset, fed by confirmed executions.
+
+    `quantity` and `cost_usd` track the open position; `realized_pnl_usd`
+    accumulates across sells. Cash (USDC) is not tracked here.
+    """
+
+    __tablename__ = "cost_basis"
+
+    owner_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    asset_address: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    quantity: Mapped[float] = mapped_column(Numeric(30, 10), default=0)
+    cost_usd: Mapped[float] = mapped_column(Numeric(20, 6), default=0)
+    realized_pnl_usd: Mapped[float] = mapped_column(Numeric(20, 6), default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class StandingOrder(Base):
+    """A limit order or a DCA schedule that the agent evaluates for one owner.
+
+    kind: limit_buy (price <= trigger), limit_sell (price >= trigger),
+    dca_buy (every interval_days). Evaluation files a pending proposal via the
+    normal trading path; nothing is signed here.
+    """
+
+    __tablename__ = "standing_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    symbol: Mapped[str] = mapped_column(String(32))
+    asset_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    book: Mapped[str] = mapped_column(String(16), default="strategic")
+    trigger_price: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
+    notional_usd: Mapped[float | None] = mapped_column(Numeric(20, 2), nullable=True)
+    quantity: Mapped[float | None] = mapped_column(Numeric(30, 10), nullable=True)
+    interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_proposal_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

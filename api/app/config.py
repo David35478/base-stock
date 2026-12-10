@@ -18,7 +18,13 @@ SNAPSHOT_PATH = os.path.join(DISCOVERY_DIR, "tokens.json")
 UNIVERSE_PATH = os.path.join(DISCOVERY_DIR, "universe-data.json")
 
 # Remote MCP (mounted at /mcp). No token = endpoint stays disabled.
-MCP_AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN", "")
 # Optional comma-separated Host allowlist; when set, DNS-rebinding protection
 # is enforced against it. When unset, the bearer token is the only gate.
 MCP_ALLOWED_HOSTS = os.environ.get("MCP_ALLOWED_HOSTS", "")
+
+# Refuse to size a trade on a reference price older than this many minutes
+# unless the caller explicitly opts in (allow_stale). The shipped discovery
+# snapshot is refreshed by redeploying; set 0 to disable the guard.
+MAX_PRICE_AGE_MINUTES = float(os.environ.get("MAX_PRICE_AGE_MINUTES", "1440"))
+# Slippage tolerance carried into every prepared swap leg (min_out), in bps.
+SLIPPAGE_BPS = float(os.environ.get("SLIPPAGE_BPS", "50"))

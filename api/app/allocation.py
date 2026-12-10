@@ -30,8 +30,16 @@ MAX_ORDERS = 10
 FEE_BPS = 3.0
 
 
-def drift(positions: list[calc.Position]) -> list[dict]:
-    """Per-book drift rows: current weight vs target and the gap."""
+def drift(positions: list[calc.Position],
+          targets: dict[str, dict[str, float]] | None = None,
+          band: float | None = None) -> list[dict]:
+    """Per-book drift rows: current weight vs target and the gap.
+
+    `targets` and `band` default to the shipped policy; a caller with a
+    per-user policy passes its own so the same math serves every book.
+    """
+    policy = targets if targets is not None else TARGETS
+    threshold = band if band is not None else BAND
     try:
         summary = calc.portfolio_summary(positions)
     except ValueError:
@@ -39,7 +47,7 @@ def drift(positions: list[calc.Position]) -> list[dict]:
     rows: list[dict] = []
     for book in calc.BOOKS:
         book_value = summary["allocation_usd"][book]
-        targets = TARGETS.get(book, {})
+        targets = policy.get(book, {})
         holdings: dict[str, float] = {}
         for p in positions:
             if p.book != book:
@@ -55,14 +63,14 @@ def drift(positions: list[calc.Position]) -> list[dict]:
             if target is None:
                 rows.append({
                     "book": book, "symbol": key, "weight": round(weight, 4),
-                    "target": None, "gap": None, "drifted": weight > BAND,
+                    "target": None, "gap": None, "drifted": weight > threshold,
                     "note": "off-policy holding: no target set",
                 })
             else:
                 gap = round(weight - target, 4)
                 rows.append({
                     "book": book, "symbol": key, "weight": round(weight, 4),
-                    "target": target, "gap": gap, "drifted": abs(gap) > BAND,
+                    "target": target, "gap": gap, "drifted": abs(gap) > threshold,
                     "note": None,
                 })
         # targets with no holding at all
@@ -70,7 +78,7 @@ def drift(positions: list[calc.Position]) -> list[dict]:
             if key not in holdings:
                 rows.append({
                     "book": book, "symbol": key, "weight": 0.0,
-                    "target": target, "gap": -target, "drifted": abs(target) > BAND,
+                    "target": target, "gap": -target, "drifted": abs(target) > threshold,
                     "note": "target has no holding",
                 })
     return rows
@@ -106,7 +114,9 @@ def est_impact_bps(notional_usd: float, pool_liquidity_usd: float | None) -> flo
     return round(FEE_BPS + share * 5_000, 2)
 
 
-def plan(positions: list[calc.Position], universe_rows: list[dict] | None) -> dict:
+def plan(positions: list[calc.Position], universe_rows: list[dict] | None,
+         targets: dict[str, dict[str, float]] | None = None,
+         band: float | None = None) -> dict:
     """Deterministic trade plan: sell drifted overweight, buy drifted
     underweight, funded by the cash book. Returns orders plus the projected
     post-trade weights. No order is planned for unpriced assets."""
@@ -137,7 +147,7 @@ def plan(positions: list[calc.Position], universe_rows: list[dict] | None) -> di
     # empty forever. Labeled snapshot prices cover exactly that case.
     snapshot = {r["ticker"]: r for r in universe.values() if r.get("ticker")}
 
-    for row in drift(positions):
+    for row in drift(positions, targets=targets, band=band):
         if row["note"] and "off-policy" in row["note"]:
             continue
         if row["symbol"].startswith("USDC"):

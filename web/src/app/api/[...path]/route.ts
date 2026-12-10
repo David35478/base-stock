@@ -9,9 +9,14 @@ async function proxy(req: NextRequest, ctx: Ctx) {
   const url = `${API}/api/${path.join("/")}${req.nextUrl.search}`;
   const body = ["GET", "HEAD"].includes(req.method) ? undefined : await req.text();
   try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    for (const name of ["authorization", "x-api-key", "x-wallet-address"]) {
+      const value = req.headers.get(name);
+      if (value) headers[name] = value;
+    }
     const res = await fetch(url, {
       method: req.method,
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: body || undefined,
       cache: "no-store",
     });

@@ -6,14 +6,13 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete
 
-from app import execution
+from app import auth, execution
 from app.db import SessionLocal
 from app.main import app
 from app.models import Asset, AuditLog, ExecutionLeg, Holding, ProposalRow, WalletAccount
 
-client = TestClient(app)
-
 ADDRESS = "0x" + "ab" * 20
+client = TestClient(app, headers={"X-Wallet-Address": ADDRESS})
 TOKEN = "0x" + "11" * 20
 USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
 
@@ -77,12 +76,9 @@ def _verified_wallet():
 
 
 def _proposal(db, orders):
-    p = ProposalRow(drift_payload={}, plan_payload={"orders": orders},
-                    status="pending")
-    db.add(p)
-    db.commit()
-    db.refresh(p)
-    return p
+    owner = auth.wallet_owner(db, ADDRESS)
+    p = ProposalRow(owner_id=owner, drift_payload={},
+                    plan_payload={"orders": orders}, status="pending")
     db.add(p)
     db.commit()
     db.refresh(p)
@@ -130,7 +126,8 @@ def _result(text):
 
 def test_execute_proposal_confirms_legs_and_audits():
     with SessionLocal() as db:
-        db.add(WalletAccount(address=ADDRESS, verified=True))
+        db.add(WalletAccount(address=ADDRESS, verified=True,
+                             owner_id=auth.wallet_owner(db, ADDRESS)))
         p = _proposal(db, [_order("sell", 2), _order("buy", 1)])
         fake = _FakeMCP([
             _result("swapped, tx: 0x" + "cd" * 32 + " ok"),
@@ -149,7 +146,8 @@ def test_execute_proposal_confirms_legs_and_audits():
 
 def test_execute_proposal_failure_stops_and_keeps_pending_legs():
     with SessionLocal() as db:
-        db.add(WalletAccount(address=ADDRESS, verified=True))
+        db.add(WalletAccount(address=ADDRESS, verified=True,
+                             owner_id=auth.wallet_owner(db, ADDRESS)))
         p = _proposal(db, [_order("sell", 2), _order("buy", 1)])
         fake = _FakeMCP([RuntimeError("insufficient allowance")])
         result = execution.execute_proposal(db, p, ADDRESS, client=fake)

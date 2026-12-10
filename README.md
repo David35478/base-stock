@@ -16,9 +16,10 @@ or any MCP client can use it. Full instructions and the workflow live in
 no key, and each user's portfolio is keyed to the Base wallet address they
 already connected in their own LLM — the model passes it as the `wallet`
 argument on every portfolio tool, so nothing needs signing up for. A personal
-key (`register_key` / `POST /api/keys`, then `Authorization: Bearer bsk_...`)
-remains available and owns its own separate book. No shared secret, no
-operator involvement.
+key (`POST /api/keys`, then `Authorization: Bearer bsk_...`) remains available
+as a REST fallback and owns its own separate book. There is no shared or demo
+book: a request with neither a wallet nor a key is research-only. No shared
+secret, no operator involvement.
 
 Stdio (Claude Desktop / Claude Code), from the `api/` directory:
 
@@ -31,8 +32,6 @@ Stdio (Claude Desktop / Claude Code), from the `api/` directory:
 
 Streamable HTTP: the deployed API mounts the MCP app at `/mcp` on the same
 port as the REST API. Standalone: `python3 -m app.mcp_server --http`.
-`MCP_AUTH_TOKEN` is optional now and only kept for old clients: when set, that
-one token still maps to the shared demo book.
 
 ## Run it
 
@@ -72,6 +71,33 @@ Two ways to trade, both with the user's own keys:
 
 Read-only tracking: `connect_wallet` → `sync_wallet` → `set_autopilot`
 lets the agent watch balances and file pending proposals on a schedule.
+
+## Policy, risk and automation
+
+Every book carries its own policy row (`api/app/policy.py`), edited from the
+dashboard's **Policy** page or the `get_policy` / `set_targets` /
+`set_risk_limits` / `set_notifications` tools:
+
+- **Targets and band:** weights per book (0–1, remainder is cash) and the
+  rebalance threshold. Drift, plans, proposals and autopilot all read it.
+- **Risk limits:** `max_order_usd`, `max_daily_usd` (rolling 24h turnover) and
+  `max_position_pct`, enforced in `trading.size_order` before a proposal is
+  filed.
+- **Price freshness:** sizing refuses a reference price older than
+  `MAX_PRICE_AGE_MINUTES` (default 1440) unless the caller passes
+  `allow_stale: true`; the response says the price's age.
+- **Slippage:** every prepared leg carries `min_out` (reference output minus
+  `SLIPPAGE_BPS`, default 50) and that bps value, for the wallet to enforce.
+- **Notifications:** a per-owner webhook receives `proposal.created`,
+  `drift.breach` and `execution.*` events.
+- **Cost basis and P&L:** confirmed executions build an average-cost book;
+  `GET /api/performance` returns realized and unrealized P&L.
+- **Standing orders:** limit buys/sells and DCA schedules
+  (`POST /api/orders`, evaluated by `POST /api/orders/run` or the autopilot
+  scan) file normal pending proposals when they trigger.
+
+Manual holdings are retired: `POST/DELETE /api/portfolio/holdings` return 410.
+The chain is the source of truth — use `POST /api/wallet/sync`.
 
 ## Layout
 
