@@ -105,13 +105,13 @@ export default function WalletPage() {
     <div className="space-y-6">
       <header className="space-y-1">
         <p className="text-[10px] uppercase tracking-widest text-muted">
-          Wallet · Base chain 8453 · Read-only
+          Wallet · Base chain 8453 · Non-custodial
         </p>
         <h1 className="text-heading text-xl font-bold tracking-tight">Your Wallet</h1>
         <p className="max-w-[65ch] text-sm leading-relaxed text-muted">
           Connect a Base wallet and the agent team researches and monitors your real holdings.
-          The manager never holds keys and never moves funds: it reads public balances, and any
-          rebalance it proposes waits for your explicit approval.
+          The manager never holds keys and never signs: it reads public balances, and any
+          rebalance it proposes waits for your explicit approval and your own wallet's signature.
         </p>
       </header>
 
@@ -206,8 +206,8 @@ export default function WalletPage() {
           When enabled (requires verified ownership), the agent team re-reads your balances on a
           schedule, reruns research on drifted holdings, and files a{" "}
           <span className="text-warn">pending</span> rebalance proposal. Proposals are executed
-          only after you approve them in Rebalancing — the agent cannot approve, and nothing on
-          chain moves in this MVP.
+          only after you approve them in Rebalancing — the agent cannot approve, and nothing moves
+          until your own wallet signs the swap.
         </p>
       </section>
 

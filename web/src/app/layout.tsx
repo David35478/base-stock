@@ -6,7 +6,7 @@ import { WalletProviders } from "./wallet-provider";
 export const metadata: Metadata = {
   title: "Portfolio Manager — Base Tokenized Stocks",
   description:
-    "Multi-agent investment management for tokenized stocks on Base. Simulated portfolio, auditable decisions.",
+    "Multi-agent investment management for tokenized stocks on Base. Non-custodial, auditable decisions.",
 };
 
 const NAV = [
@@ -42,7 +42,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               ))}
             </nav>
             <span className="ml-auto rounded-sm border border-warn/40 bg-warn/10 px-2 py-1 text-[10px] text-warn">
-              SIMULATED · NO TRADING
+              NON-CUSTODIAL · YOUR WALLET SIGNS
             </span>
           </div>
         </header>
@@ -50,8 +50,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <footer className="mx-auto max-w-6xl px-4 pb-8 pt-4 text-[11px] leading-relaxed text-muted">
           Reference values come from the Coinbase tokenized-stocks API or a labeled discovery
           snapshot and are not executable market prices. Tokenized stocks do not confer shareholder
-          or voting rights. Portfolios shown are simulated demo data; no trading, custody, or wallet
-          keys. Not available to US users.
+          or voting rights. This manager never holds your keys and never signs: every swap is
+          prepared as exact legs, stays pending until you approve it, and is signed by your own Base
+          wallet. No custody, no transfers. Not available to US users.
         </footer>
         </WalletProviders>
       </body>

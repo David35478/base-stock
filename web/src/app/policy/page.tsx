@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ErrorBox, Skeleton } from "../components";
-import { authHeaders, usd } from "@/lib/api";
+import { ErrorBox, NoWallet, Skeleton, isUnauthorized } from "../components";
+import { ApiError, authHeaders, usd } from "@/lib/api";
 
 const API = "";
 
@@ -52,7 +52,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail ?? `${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, body.detail ?? `${res.status} ${res.statusText}`);
   }
   return (await res.json()) as T;
 }
@@ -84,6 +84,7 @@ export default function PolicyPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [needsWallet, setNeedsWallet] = useState(false);
 
   const [weights, setWeights] = useState<Record<string, { symbol: string; weight: string }[]>>({});
   const [band, setBand] = useState("");
@@ -120,8 +121,16 @@ export default function PolicyPage() {
         });
         setHook(p.notify_url ?? "");
         setError(null);
+        setNeedsWallet(false);
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : "request failed"))
+      .catch((e: unknown) => {
+        if (isUnauthorized(e)) {
+          setNeedsWallet(true);
+          setError(null);
+          return;
+        }
+        setError(e instanceof Error ? e.message : "request failed");
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -203,21 +212,33 @@ export default function PolicyPage() {
     );
   }
 
+  const header = (
+    <header>
+      <p className="text-[10px] uppercase tracking-widest text-muted">Policy · this book</p>
+      <h1 className="mt-1 text-2xl font-bold tracking-tight text-heading">
+        Targets, limits and automation
+      </h1>
+      <p className="mt-1 text-xs text-muted">
+        Every rebalance, trade and autopilot pass for this book reads these settings.
+        The wallet always signs; nothing here can move funds.
+      </p>
+    </header>
+  );
+
+  if (needsWallet) {
+    return (
+      <div className="space-y-4">
+        {header}
+        <NoWallet what="your targets, risk limits, P&L and standing orders" />
+      </div>
+    );
+  }
   if (error && !policy) return <ErrorBox message={error} onRetry={load} />;
   if (loading && !policy) return <Skeleton rows={6} />;
 
   return (
     <div className="space-y-4">
-      <header>
-        <p className="text-[10px] uppercase tracking-widest text-muted">Policy · this book</p>
-        <h1 className="mt-1 text-2xl font-bold tracking-tight text-heading">
-          Targets, limits and automation
-        </h1>
-        <p className="mt-1 text-xs text-muted">
-          Every rebalance, trade and autopilot pass for this book reads these settings.
-          The wallet always signs; nothing here can move funds.
-        </p>
-      </header>
+      {header}
 
       {error ? <ErrorBox message={error} onRetry={load} /> : null}
       {notice ? (

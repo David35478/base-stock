@@ -1,8 +1,31 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 
-import { authHeaders } from "@/lib/api";
+import { ApiError, authHeaders } from "@/lib/api";
+
+export function isUnauthorized(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 401;
+}
+
+export function NoWallet({ what = "your holdings" }: { what?: string }) {
+  return (
+    <div className="rounded-md border border-border bg-surface p-4 shadow-1">
+      <p className="text-sm font-semibold text-heading">No wallet connected yet</p>
+      <p className="mt-1 max-w-[60ch] text-xs leading-relaxed text-muted">
+        Connect a Base wallet and sync its balances to see {what} here. Nothing is guessed in
+        the meantime.
+      </p>
+      <Link
+        href="/wallet"
+        className="mt-3 inline-flex min-h-11 items-center rounded-sm border border-border bg-surface-2 px-3 text-xs text-text hover:border-accent hover:text-accent"
+      >
+        Connect a wallet <span aria-hidden="true">→</span>
+      </Link>
+    </div>
+  );
+}
 
 export function useApi<T>(path: string, refreshKey = 0) {
   const [data, setData] = useState<T | null>(null);
@@ -16,8 +39,9 @@ export function useApi<T>(path: string, refreshKey = 0) {
       .then((headers) => fetch(`${path}`, { cache: "no-store", headers }))
       .then(async (r) => {
         // 404 is an empty book, not a failure: a fresh personal book has no
-        // holdings until the first sync or seeded position.
-        if (r.status === 404) return null;
+        // holdings until the first sync or seeded position. 401 is the same
+        // thing for a visitor who has not connected a wallet yet.
+        if (r.status === 404 || r.status === 401) return null;
         if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
         return r.json();
       })
@@ -47,7 +71,7 @@ export function ErrorBox({ message, onRetry }: { message: string; onRetry?: () =
     <div className="rounded-sm border border-danger/40 bg-danger/10 p-4 text-sm text-text">
       <p className="text-danger">Data unavailable: {message}</p>
       <p className="mt-1 text-xs text-muted">
-        The API on port 8000 may be down. Live data is never fabricated here.
+        The service did not answer. Live data is never fabricated here.
       </p>
       {onRetry ? (
         <button onClick={onRetry} className="mt-3 rounded-sm border border-border px-3 py-2 text-xs hover:bg-surface-2">

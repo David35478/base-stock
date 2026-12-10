@@ -273,8 +273,9 @@ export default function RunDetailPage() {
 
       <p className="text-[11px] leading-relaxed text-muted">
         Research output is informational only. Reports are computed from labeled market data
-        (live Coinbase API rows or discovery snapshots — see each badge); no trading, custody or
-        wallet keys are involved. Stances are not investment advice.
+        (live Coinbase API rows or discovery snapshots — see each badge). Trading is never part of
+        a research run, and this manager holds no keys and never signs; swaps are prepared for your
+        own wallet to sign. Stances are not investment advice.
       </p>
     </div>
   );

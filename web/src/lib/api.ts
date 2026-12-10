@@ -69,10 +69,20 @@ export async function authHeaders(): Promise<Record<string, string>> {
   return key ? { Authorization: `Bearer ${key}` } : {};
 }
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, { cache: "no-store", ...init });
   if (!res.ok) {
-    throw new Error(`${res.status} ${res.statusText}: ${path}`);
+    throw new ApiError(res.status, `${res.status} ${res.statusText}: ${path}`);
   }
   return res.json() as Promise<T>;
 }

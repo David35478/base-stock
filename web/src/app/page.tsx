@@ -21,7 +21,7 @@ export default function OverviewPage() {
   return (
     <div className="space-y-6">
       <section>
-        <p className="text-[10px] uppercase tracking-widest text-muted">Portfolio Manager · Simulated · Base</p>
+        <p className="text-[10px] uppercase tracking-widest text-muted">Portfolio Manager · Non-custodial · Base</p>
         <h1 className="mt-1 text-2xl font-bold tracking-tight text-heading">
           Every allocation is computed, never invented
         </h1>
@@ -56,7 +56,7 @@ export default function OverviewPage() {
         <header className="flex items-center justify-between border-b border-border px-4 py-3">
           <h2 className="text-sm font-bold text-heading">Current holdings</h2>
           <Link href="/portfolio" className="text-xs text-accent hover:underline">
-            Manage →
+            Manage <span aria-hidden="true">→</span>
           </Link>
         </header>
         {pf.loading ? (
@@ -86,14 +86,22 @@ export default function OverviewPage() {
             </tbody>
           </table>
           </div>
-        ) : null}
+        ) : (
+          <p className="p-4 text-xs text-muted">
+            No wallet connected yet —{" "}
+            <Link href="/wallet" className="text-accent underline underline-offset-2 hover:no-underline">
+              connect your Base wallet
+            </Link>{" "}
+            to see your book.
+          </p>
+        )}
       </section>
 
       <section aria-label="Asset coverage" className="rounded-md border border-border bg-surface p-4 shadow-1">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-bold text-heading">Base tokenized-stock coverage</h2>
           <Link href="/markets" className="text-xs text-accent hover:underline">
-            Explore markets →
+            Explore markets <span aria-hidden="true">→</span>
           </Link>
         </div>
         <p className="mt-2 text-2xl font-bold tabular-nums text-heading">

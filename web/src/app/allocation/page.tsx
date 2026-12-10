@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ErrorBox, Skeleton } from "../components";
+import { ErrorBox, NoWallet, Skeleton, isUnauthorized } from "../components";
 import {
   approveProposal,
   createProposal,
@@ -102,6 +102,7 @@ export default function AllocationPage() {
   const [plan, setPlan] = useState<TradePlan | null>(null);
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [needsWallet, setNeedsWallet] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
@@ -111,8 +112,16 @@ export default function AllocationPage() {
         setPlan(p);
         setProposals(pr);
         setError(null);
+        setNeedsWallet(false);
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : "request failed"));
+      .catch((e: unknown) => {
+        if (isUnauthorized(e)) {
+          setNeedsWallet(true);
+          setError(null);
+          return;
+        }
+        setError(e instanceof Error ? e.message : "request failed");
+      });
   }, []);
 
   useEffect(load, [load]);
@@ -134,6 +143,10 @@ export default function AllocationPage() {
         </p>
       </header>
 
+      {needsWallet ? (
+        <NoWallet what="your drift, trade plan and proposals" />
+      ) : (
+        <>
       {error ? <ErrorBox message={error} onRetry={load} /> : null}
       {!drift || !plan ? (
         error ? null : <Skeleton rows={6} />
@@ -185,8 +198,8 @@ export default function AllocationPage() {
                   Proposal #{pending.id} is pending your approval
                 </p>
                 <p className="mt-1 text-[11px] text-muted">
-                  Approving applies {pending.orders} order(s) to the simulated portfolio. Nothing
-                  touches a real wallet.
+                  Approving applies {pending.orders} order(s) to this book. Each order stays
+                  pending until your own Base wallet signs it — this server never signs.
                 </p>
                 <div className="mt-2 flex gap-2">
                   <button
@@ -217,6 +230,8 @@ export default function AllocationPage() {
               {proposals.length === 0 ? <li className="text-[11px] text-muted">No proposals yet.</li> : null}
             </ul>
           </section>
+        </>
+      )}
         </>
       )}
     </div>
