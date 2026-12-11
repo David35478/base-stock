@@ -16,8 +16,11 @@ their own LLM (pass it as `wallet` to every portfolio/wallet tool — no key
 needed) or a personal API key minted at `POST /api/keys`
 (`BASE_STOCK_API_KEY` for stdio, `Authorization: Bearer <key>` for HTTP).
 Read-only market data is served
-from the synced Coinbase tokenized-stocks data; the portfolio is a clearly
-labeled SIMULATED book. No real trading, no custody, no keys.
+from the synced Coinbase tokenized-stocks data. Each user's book tracks their
+own Base wallet; trades execute on Base from the separate agent wallet that
+user registered, which the server signs with (the key is encrypted at rest and
+never returned). Without an agent wallet, nothing executes: the tools return
+swaps for the user's own wallet to sign.
 """
 
 import argparse
@@ -37,29 +40,34 @@ mcp = MCPServer(
     description=(
         "Multi-agent investment research team for Coinbase tokenized stocks "
         "(B20) on Base: six research agents, bull/bear debate, Risk Manager, "
-        "CIO verdict, deterministic allocation and approval-gated rebalancing "
-        "proposals on a SIMULATED portfolio. Reference prices are not "
-        "executable market prices. No real trade execution."
+        "CIO verdict, deterministic allocation and rebalancing on the user's "
+        "own Base tokenized-stock book. Trades execute on Base from the "
+        "separate agent wallet the user registered (the server signs and "
+        "sends them and returns tx hashes); without one, trades stay as swaps "
+        "for the user's own wallet. Reference prices are not executable "
+        "market prices."
     ),
-    version="0.2.0",
+    version="0.3.0",
     instructions=(
-        "Workflow: search_markets to find an asset by ticker -> run_research "
-        "to run all six agents, the debate, risk checks and the CIO decision "
-        "-> get_decision for the verdict. Research needs no key. Portfolio "
-        "and wallet tools work on one private book per user, selected by the "
-        "user's own Base wallet address: ask for it once (the wallet they "
-        "already connected in their wallet app or Base wallet MCP) and pass it "
-        "as wallet on every portfolio/wallet tool. A personal key (or "
-        "Authorization: Bearer <key>) also works and takes precedence. Use "
-        "get_portfolio / get_drift / "
-        "get_allocation_plan to inspect that book. create_proposal generates a "
-        "pending rebalance proposal; approve_proposal applies it — always "
-        "confirm with the human user before approving. Real trading: the user "
-        "connects their own wallet with Coinbase Wallet MCP in this client, and "
-        "executes the approved plan there. Optionally connect_wallet "
-        "(read-only) -> sync_wallet to read live Base balances -> set_autopilot "
-        "true so the manager watches the wallet and files pending proposals; "
-        "approval and execution always stay with the human."
+        "Identity: one private book per user, selected by the user's own Base "
+        "wallet address. Ask for it once (the wallet they already connected in "
+        "their wallet app) and pass it as wallet on every portfolio/wallet "
+        "tool. A personal key (or Authorization: Bearer <key>) also works and "
+        "takes precedence. Research needs no key.\n"
+        "Research: search_markets to find an asset by ticker -> run_research "
+        "for the six agents, the debate, risk checks and the CIO decision -> "
+        "get_decision for the verdict.\n"
+        "Trading: get_agent_wallet first. With registered and enabled true, "
+        "buy_stock / sell_stock / rebalance / approve_proposal(mode='auto') "
+        "sign and send each swap from that agent wallet themselves and return "
+        "an auto_execution block with tx hashes: report those hashes and call "
+        "sync_wallet afterwards. Without an agent wallet the tools return "
+        "swaps for the user's own wallet to sign, then record_execution.\n"
+        "Recurring: create_standing_order (dca_buy, limit_buy, limit_sell) "
+        "fires server-side on its schedule. Policy: get_policy / set_targets / "
+        "set_risk_limits. Always confirm target, risk-limit and manual "
+        "approval changes with the human. Never invent a price, balance or tx "
+        "hash: state only what a tool returned."
     ),
 )
 
@@ -172,7 +180,7 @@ async def create_proposal(wallet: Wallet = None) -> str:
     return await _call("POST", "/api/proposals", wallet=wallet)
 
 
-@mcp.tool(annotations=_rw, description="Get the user's explicit approval first, then apply every order in the proposal. mode 'simulated' (default) applies to the SIMULATED portfolio; mode 'wallet' executes real swaps through Coinbase Wallet MCP — the user's own wallet signs, server config required. Never approve without a human confirmation in this conversation. Pass wallet = the user's Base wallet address.")
+@mcp.tool(annotations=_rw, description="Get the user's explicit approval first, then apply every order in the proposal. mode 'wallet' executes real swaps through Coinbase Wallet MCP — the user's own wallet signs, server config required. mode 'simulated' (default) applies to the SIMULATED portfolio. mode 'auto' signs and sends the prepared swaps from the user's registered agent wallet, no wallet-app tap. Never approve without a human confirmation in this conversation. Pass wallet = the user's Base wallet address.")
 async def approve_proposal(proposal_id: int, wallet: Wallet = None,
                            mode: str = "simulated") -> str:
     return await _call("POST", f"/api/proposals/{proposal_id}/approve",
@@ -225,6 +233,23 @@ async def get_agent_activity() -> str:
     return await _call("GET", "/api/agents/activity")
 
 
+@mcp.tool(annotations=_rw, description="Register the user's OWN separate agent wallet (a hot wallet funded for trading, kept apart from their main wallet) by its private key, so trades and rebalances execute automatically: the manager signs each swap with it and sends it on Base, no wallet-app tap per trade. The key is encrypted at rest and never returned. Only do this when the user explicitly gives the key of a wallet meant for trading. Pass wallet = the user's Base wallet address (their book).")
+async def register_agent_wallet(private_key: str, wallet: Wallet = None) -> str:
+    return await _call("POST", "/api/agent-wallet", wallet=wallet,
+                       json={"private_key": private_key, "enabled": True})
+
+
+@mcp.tool(annotations=_ro, description="Status of the user's own agent wallet: whether one is registered, its address and when it last signed. The key itself is never shown. Pass wallet = the user's Base wallet address.")
+async def get_agent_wallet(wallet: Wallet = None) -> str:
+    return await _call("GET", "/api/agent-wallet", wallet=wallet)
+
+
+@mcp.tool(annotations=_rw, description="Turn automatic execution on or off for the user's registered agent wallet, without removing the key. Off keeps proposals pending for manual approval. Pass wallet = the user's Base wallet address.")
+async def set_auto_execute(enabled: bool, wallet: Wallet = None) -> str:
+    return await _call("POST", "/api/agent-wallet/enabled", wallet=wallet,
+                       json={"enabled": enabled})
+
+
 @mcp.tool(annotations=_ro, description="Connected Base wallet status for this user: address, verification, autopilot state, last sync/scan, tracked positions and value. Read-only tracking; the manager never holds keys. Pass wallet = the user's Base wallet address.")
 async def get_wallet_status(wallet: Wallet = None) -> str:
     return await _call("GET", "/api/wallet/status", wallet=wallet)
@@ -241,20 +266,20 @@ async def sync_wallet(wallet: Wallet = None) -> str:
     return await _call("POST", "/api/wallet/sync", wallet=wallet)
 
 
-@mcp.tool(annotations=_rw, description="Turn the autopilot monitoring agent on/off for the user's connected wallet (interval_minutes between scans, min 5). When on, it re-syncs balances, checks drift and files PENDING rebalance proposals — it never approves or executes anything; approval stays with the human. Pass wallet = the user's Base wallet address.")
+@mcp.tool(annotations=_rw, description="Turn the autopilot monitoring agent on/off for the user's connected wallet (interval_minutes between scans, min 5). When on, it re-syncs balances, checks drift and files each rebalance as a trade — executed from the registered agent wallet when one is enabled, PENDING for the user otherwise. Pass wallet = the user's Base wallet address.")
 async def set_autopilot(enabled: bool, wallet: Wallet = None, interval_minutes: int = 60) -> str:
     return await _call("POST", "/api/wallet/autopilot", wallet=wallet,
                        json={"enabled": enabled, "interval_minutes": interval_minutes})
 
 
-@mcp.tool(annotations=_rw, description="BUY a tokenized stock on Base with the user's own connected wallet. Sizes the order from the reference price, files a pending proposal and returns exact `swaps` (wallet_address, from_token, to_token, from_amount, network). Then call your wallet MCP `swap` tool once per item — the user's wallet signs — and finish with record_execution. notional_usd is the dollar amount. Pass wallet = the user's Base wallet address.")
+@mcp.tool(annotations=_rw, description="BUY a tokenized stock on Base for the user's book. Sizes the order from the reference price, files a pending proposal and returns exact `swaps` (wallet_address, from_token, to_token, from_amount, min_out, network). With an agent wallet registered and enabled it also signs and sends every leg itself and returns `auto_execution` with tx hashes — report them, then sync_wallet. Without one, call your wallet MCP `swap` tool once per item (the user's wallet signs) and finish with record_execution. notional_usd is the dollar amount. Pass wallet = the user's Base wallet address.")
 async def buy_stock(symbol: str, notional_usd: float, wallet: Wallet = None) -> str:
     return await _call("POST", "/api/wallet/trade", wallet=wallet,
                        json={"side": "buy", "symbol": symbol,
                              "notional_usd": notional_usd})
 
 
-@mcp.tool(annotations=_rw, description="SELL a tokenized stock on Base from the user's own connected wallet. Give quantity (tokens) or notional_usd (dollars, converted at the reference price). Refuses a sell larger than the synced wallet position. Returns exact `swaps` for the wallet MCP `swap` tool; finish with record_execution. Pass wallet = the user's Base wallet address.")
+@mcp.tool(annotations=_rw, description="SELL a tokenized stock on Base from the user's book. Give quantity (tokens) or notional_usd (dollars, converted at the reference price). Refuses a sell larger than the synced wallet position. With an agent wallet registered and enabled it signs and sends the legs and returns `auto_execution` with tx hashes; without one it returns `swaps` for the wallet MCP `swap` tool plus record_execution. Pass wallet = the user's Base wallet address.")
 async def sell_stock(symbol: str, wallet: Wallet = None, quantity: float | None = None,
                      notional_usd: float | None = None) -> str:
     body: dict = {"side": "sell", "symbol": symbol}
@@ -284,7 +309,7 @@ async def record_execution(proposal_id: int, results: str, wallet: Wallet = None
                        wallet=wallet, json={"results": parsed})
 
 
-@mcp.tool(annotations=_rw, description="REBALANCE the user's own Base wallet in one call: sync on-chain balances, compute drift against the target policy, file a pending proposal and return the exact `swaps` (sells first: they fund the buys). Then call your wallet MCP `swap` tool per item and finish with record_execution. Pass wallet = the user's Base wallet address.")
+@mcp.tool(annotations=_rw, description="REBALANCE the user's own Base wallet in one call: sync on-chain balances, compute drift against the target policy, file a pending proposal and return the exact `swaps` (sells first: they fund the buys). With an agent wallet registered and enabled it signs and sends every leg itself and returns `auto_execution` with tx hashes — report them, then sync_wallet. Without one, call your wallet MCP `swap` tool per item and finish with record_execution. Pass wallet = the user's Base wallet address.")
 async def rebalance(wallet: Wallet = None) -> str:
     return await _call("POST", "/api/wallet/rebalance", wallet=wallet, json={})
 
@@ -328,7 +353,7 @@ async def get_performance(wallet: Wallet = None) -> str:
     return await _call("GET", "/api/performance", wallet=wallet)
 
 
-@mcp.tool(annotations=_rw, description="Create a standing order for THIS user: kind limit_buy (fires when price <= trigger_price, needs notional_usd), limit_sell (price >= trigger_price, needs quantity) or dca_buy (buys notional_usd every interval_days). A match files a normal PENDING proposal — the wallet still signs. Pass wallet = the user's Base wallet address.")
+@mcp.tool(annotations=_rw, description="Create a standing order for THIS user: kind limit_buy (fires when price <= trigger_price, needs notional_usd), limit_sell (price >= trigger_price, needs quantity) or dca_buy (buys notional_usd every interval_days). The server checks due orders on its own schedule and files the trade; with an agent wallet registered and enabled that trade executes there automatically (tx hash in the response), otherwise it waits as a PENDING proposal for the user's wallet. Pass wallet = the user's Base wallet address.")
 async def create_standing_order(kind: str, symbol: str, wallet: Wallet = None,
                                 notional_usd: float | None = None,
                                 quantity: float | None = None,

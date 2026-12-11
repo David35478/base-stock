@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
-from . import allocation, notify, performance, policy, portfolio, wallet
+from . import allocation, execution, notify, performance, policy, portfolio, wallet
 from .config import MAX_PRICE_AGE_MINUTES, SLIPPAGE_BPS
 from .models import Asset, AuditLog, ExecutionLeg, Holding, ProposalRow, WalletAccount
 
@@ -410,11 +410,19 @@ def trade(db: Session, owner_id: int, side: str, query: str,
          "wallet": (wallet_address or "").lower(),
          "note": "single order; the user's wallet signs the swap"})
     legs = prepare(db, proposal, wallet_address)
-    return {"proposal_id": proposal.id, "status": proposal.status,
-            "order": order, "swaps": swaps(legs, wallet_address),
-            "next": ("call your wallet MCP swap tool once per item in swaps "
-                     "(network base), then record_execution with each leg_id, "
-                     "status and tx hash")}
+    auto = execution.auto_execute(db, proposal)
+    out = {"proposal_id": proposal.id, "status": proposal.status,
+           "order": order, "swaps": swaps(legs, wallet_address),
+           "next": ("call your wallet MCP swap tool once per item in swaps "
+                    "(network base), then record_execution with each leg_id, "
+                    "status and tx hash")}
+    if auto is not None:
+        out["status"] = proposal.status
+        out["auto_execution"] = auto
+        out["next"] = ("nothing to sign: the agent wallet executed the swap"
+                       if auto.get("confirmed") else
+                       f"automatic execution failed: {auto.get('failed')}")
+    return out
 
 
 def cap_orders(orders: list[dict], max_order_usd: float) -> tuple[list[dict], list[dict]]:
@@ -466,9 +474,17 @@ def rebalance(db: Session, owner_id: int, wallet_address: str = "") -> dict:
          "trigger": "rebalance", "wallet": (wallet_address or "").lower()},
         drift_rows)
     legs = prepare(db, proposal, wallet_address)
-    return {"action": "proposal.created", "proposal_id": proposal.id,
-            "status": proposal.status, "drift": drift_rows, "plan": plan,
-            "swaps": swaps(legs, wallet_address),
-            "next": ("call your wallet MCP swap tool once per item in swaps "
-                     "(sells first: they fund the buys), then record_execution "
-                     "with each leg_id, status and tx hash")}
+    auto = execution.auto_execute(db, proposal)
+    out = {"action": "proposal.created", "proposal_id": proposal.id,
+           "status": proposal.status, "drift": drift_rows, "plan": plan,
+           "swaps": swaps(legs, wallet_address),
+           "next": ("call your wallet MCP swap tool once per item in swaps "
+                    "(sells first: they fund the buys), then record_execution "
+                    "with each leg_id, status and tx hash")}
+    if auto is not None:
+        out["status"] = proposal.status
+        out["auto_execution"] = auto
+        out["next"] = ("nothing to sign: the agent wallet executed the swaps"
+                       if auto.get("confirmed") else
+                       f"automatic execution failed: {auto.get('failed')}")
+    return out

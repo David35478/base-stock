@@ -101,9 +101,21 @@ class ProposalApproveIn(BaseModel):
     @classmethod
     def _mode(cls, v: str) -> str:
         v = v.lower()
-        if v not in ("simulated", "wallet"):
-            raise ValueError("mode must be 'simulated' or 'wallet'")
+        if v not in ("simulated", "wallet", "auto"):
+            raise ValueError("mode must be 'simulated', 'wallet' or 'auto'")
         return v
+
+
+class AgentWalletIn(BaseModel):
+    """The private key of the user's own separate agent wallet. It is encrypted
+    at rest, never returned, and used only to sign the swaps the user asked for
+    (the manager executes them automatically with it)."""
+    private_key: str
+    enabled: bool = True
+
+
+class AgentWalletEnabledIn(BaseModel):
+    enabled: bool
 
 
 class TradeIn(BaseModel):

@@ -2,9 +2,9 @@
 
 Each scan: re-read on-chain balances for one owner's wallet, check drift
 against targets, and when drift exceeds the band, run fresh research on the
-largest drifted holding and file a *pending* rebalance proposal. It never
-approves, never executes and never moves funds — approval stays a human step,
-per the product spec.
+largest drifted holding and file a rebalance proposal. Approval stays a human
+step unless the owner registered their own agent wallet, in which case the
+proposal signs and sends itself with that key (`execution.auto_execute`).
 
 One deployment serves many owners; every scan is scoped to the wallet's owner
 so one person's autopilot never touches another person's book.
@@ -16,7 +16,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from . import allocation, notify, policy, portfolio, standing_orders, trading, wallet
+from . import (agent_wallet, allocation, execution, notify, policy, portfolio,
+               standing_orders, trading, wallet)
 from .agents import graph as research_graph
 from .db import SessionLocal
 from .models import Asset, AuditLog, ProposalRow, WalletAccount
@@ -93,10 +94,20 @@ def scan_once(db: Session, owner_id: int = 0) -> dict:
         db.add(AuditLog(owner_id=owner_id, actor="autopilot", action="proposal.created", payload={
             "proposal_id": row.id, "orders": len(plan["orders"]),
             "drifted_symbols": [r.get("symbol") for r in drifted],
-            "note": "pending; execution requires human approval in the app"}))
+            "note": "executes automatically when an agent wallet is registered"}))
         db.commit()
-        return {"synced": result, "action": "proposal.created", "proposal_id": row.id,
-                "orders": len(plan["orders"])}
+        auto = None
+        if agent_wallet.enabled_for(db, owner_id) is not None:
+            try:
+                trading.prepare(db, row, acct.address)
+            except trading.TradeError as e:
+                log.warning("autopilot proposal %s cannot be sized: %s", row.id, e)
+            auto = execution.auto_execute(db, row)
+        out = {"synced": result, "action": "proposal.created", "proposal_id": row.id,
+               "orders": len(plan["orders"])}
+        if auto is not None:
+            out["auto_execution"] = auto
+        return out
     db.add(AuditLog(owner_id=owner_id, actor="autopilot", action="scan.no_action",
                     payload={"reason": "drift beyond band but planner produced no orders"}))
     db.commit()

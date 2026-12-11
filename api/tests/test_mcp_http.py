@@ -41,6 +41,7 @@ EXPECTED_TOOLS = {
     "get_policy", "set_targets", "set_risk_limits", "set_notifications",
     "get_performance", "create_standing_order", "list_standing_orders",
     "cancel_standing_order", "run_standing_orders",
+    "register_agent_wallet", "get_agent_wallet", "set_auto_execute",
 }
 
 
@@ -50,6 +51,7 @@ BOOK_TOOLS = {
     "approve_proposal", "get_execution", "reject_proposal", "get_history",
     "get_wallet_status", "sync_wallet", "set_autopilot", "buy_stock",
     "sell_stock", "prepare_swaps", "record_execution", "rebalance",
+    "register_agent_wallet", "get_agent_wallet", "set_auto_execute",
 }
 
 

@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
-from app import allocation, auth
+from app import allocation, auth, standing_orders, trading
 from app.db import SessionLocal
 from app.main import app
 from app.models import (ApiKey, Asset, AuditLog, CostBasis, ExecutionLeg,
@@ -264,3 +264,62 @@ def test_dca_is_not_due_on_creation_and_rejects_bad_schedules(client):
     bad = c.post("/api/orders", headers=H_A,
                  json={"kind": "dca_buy", "symbol": "NVDAc", "notional_usd": 25})
     assert bad.status_code == 400
+
+
+def test_scheduler_runs_due_dca_itself_and_leaves_limit_orders_manual(client):
+    c, owner_a, _ = client
+    _fund(owner_a)
+    dca = c.post("/api/orders", headers=H_A,
+                 json={"kind": "dca_buy", "symbol": "NVDAc",
+                       "notional_usd": 25, "interval_days": 7})
+    assert dca.status_code == 201, dca.text
+    dca_id = dca.json()["id"]
+    limit = c.post("/api/orders", headers=H_A,
+                   json={"kind": "limit_buy", "symbol": "NVDAc",
+                         "notional_usd": 10, "trigger_price": _price() * 1.1})
+    assert limit.status_code == 201, limit.text
+    limit_id = limit.json()["id"]
+    with SessionLocal() as db:
+        row = db.get(StandingOrder, dca_id)
+        row.next_run_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+
+    first = standing_orders.run_due()
+    events = [e for r in first for e in r["events"] if e["order_id"] == dca_id]
+    assert events and events[0]["fired"] is True and events[0]["proposal_id"]
+
+    # The same slot never fires twice, and the next pass finds nothing due.
+    second = standing_orders.run_due()
+    assert not [e for r in second for e in r["events"]
+                if e["order_id"] == dca_id and e["fired"]]
+
+    listed = {o["id"]: o for o in c.get("/api/orders", headers=H_A).json()["orders"]}
+    assert listed[dca_id]["status"] == "active"
+    assert listed[limit_id]["status"] == "active"
+
+
+def test_refused_trade_keeps_the_dca_slot_and_the_limit_order_active(client):
+    c, owner_a, _ = client
+    _fund(owner_a)
+    dca = c.post("/api/orders", headers=H_A,
+                 json={"kind": "dca_buy", "symbol": "NVDAc",
+                       "notional_usd": 25, "interval_days": 7}).json()
+    limit = c.post("/api/orders", headers=H_A,
+                   json={"kind": "limit_buy", "symbol": "NVDAc",
+                         "notional_usd": 10, "trigger_price": _price() * 1.1}).json()
+    due = datetime.now(timezone.utc) - timedelta(minutes=1)
+    with SessionLocal() as db:
+        db.get(StandingOrder, dca["id"]).next_run_at = due
+        db.commit()
+    with mock.patch("app.standing_orders.trading.trade",
+                    side_effect=trading.TradeError("wallet unreachable")):
+        with SessionLocal() as db:
+            out = standing_orders.evaluate(db, owner_a, WALLET_A)
+    events = {e["order_id"]: e for e in out["events"]}
+    assert events[dca["id"]]["fired"] is False
+    assert "wallet unreachable" in events[dca["id"]]["reason"]
+    assert events[limit["id"]]["fired"] is False
+    with SessionLocal() as db:
+        row = db.get(StandingOrder, dca["id"])
+        assert row.next_run_at == due          # the slot was not spent
+        assert db.get(StandingOrder, limit["id"]).status == "active"

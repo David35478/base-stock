@@ -1,22 +1,36 @@
 """Standing orders: limit buys/sells and DCA schedules, filed as proposals.
 
-A standing order never trades on its own and never signs. On each evaluation
-the reference price is compared with the trigger (limit) or the calendar with
-the schedule (DCA); a match files a normal pending proposal through
-`trading.trade`, so the wallet still signs every swap.
+A standing order never signs by itself: on each evaluation the reference price
+is compared with the trigger (limit) or the calendar with the schedule (DCA); a
+match files a normal proposal through `trading.trade`. That proposal executes
+automatically when the owner registered an agent wallet; otherwise the user's
+own wallet signs the swap.
 
 The evaluation is idempotent per slot: a DCA order advances `next_run_at` once
 and a limit order is paused after it fires, so a double call files one proposal.
+
+DCA schedules also run on a background loop in this process: `run_due` evaluates
+every owner with an active `dca_buy` order and nothing else, so limit orders
+keep their explicit `run_standing_orders` trigger.
 """
 
+import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
 from . import policy, portfolio, trading
-from .models import AuditLog, StandingOrder
+from .config import STANDING_ORDERS_INTERVAL_SECONDS
+from .db import SessionLocal
+from .models import ApiKey, AuditLog, StandingOrder
 
 KINDS = ("limit_buy", "limit_sell", "dca_buy")
+AUTO_KINDS = ("dca_buy",)
+FIRST_RUN_DELAY_SECONDS = 30
+MIN_INTERVAL_SECONDS = 60
+
+log = logging.getLogger(__name__)
 
 
 class OrderError(RuntimeError):
@@ -84,11 +98,17 @@ def cancel(db: Session, owner_id: int, order_id: int) -> dict:
     return _as_dict(row)
 
 
-def evaluate(db: Session, owner_id: int, wallet_address: str = "") -> dict:
-    """Check every active order for this owner and file proposals for matches."""
-    rows = (db.query(StandingOrder)
-              .filter_by(owner_id=owner_id, status="active")
-              .order_by(StandingOrder.id).all())
+def evaluate(db: Session, owner_id: int, wallet_address: str = "",
+             kinds: tuple[str, ...] | None = None) -> dict:
+    """Check active orders for this owner and file proposals for matches.
+
+    `kinds` narrows the pass (the scheduler only evaluates DCA schedules); the
+    default checks every active order.
+    """
+    query = db.query(StandingOrder).filter_by(owner_id=owner_id, status="active")
+    if kinds:
+        query = query.filter(StandingOrder.kind.in_(tuple(kinds)))
+    rows = query.order_by(StandingOrder.id).all()
     now = datetime.now(timezone.utc)
     fired: list[dict] = []
     for row in rows:
@@ -104,7 +124,6 @@ def evaluate(db: Session, owner_id: int, wallet_address: str = "") -> dict:
                               "reason": "not due yet"})
                 continue
             result = _fire(db, owner_id, row, "buy", price, wallet_address)
-            row.next_run_at = now + timedelta(days=int(row.interval_days or 1))
         elif row.kind == "limit_buy":
             if price > float(row.trigger_price):
                 fired.append({"order_id": row.id, "fired": False,
@@ -112,7 +131,6 @@ def evaluate(db: Session, owner_id: int, wallet_address: str = "") -> dict:
                                         f"{float(row.trigger_price):.4f}"})
                 continue
             result = _fire(db, owner_id, row, "buy", price, wallet_address)
-            row.status = "filled"
         else:  # limit_sell
             if price < float(row.trigger_price):
                 fired.append({"order_id": row.id, "fired": False,
@@ -120,11 +138,72 @@ def evaluate(db: Session, owner_id: int, wallet_address: str = "") -> dict:
                                         f"{float(row.trigger_price):.4f}"})
                 continue
             result = _fire(db, owner_id, row, "sell", price, wallet_address)
-            row.status = "filled"
         row.last_run_at = now
+        if not result.get("fired"):
+            # A refused trade must not spend a DCA slot or mark a limit order
+            # filled: keep it active so the next pass retries.
+            db.commit()
+            log.warning("standing order %s not fired: %s", row.id,
+                        result.get("reason"))
+            fired.append({"order_id": row.id, **result})
+            continue
+        if row.kind == "dca_buy":
+            row.next_run_at = now + timedelta(days=int(row.interval_days or 1))
+        else:
+            row.status = "filled"
         db.commit()
         fired.append({"order_id": row.id, **result})
     return {"checked": len(rows), "events": fired}
+
+
+def run_due() -> list[dict]:
+    """One scheduler pass: evaluate due DCA schedules for every owner."""
+    with SessionLocal() as db:
+        owners = [r[0] for r in db.query(StandingOrder.owner_id)
+                  .filter(StandingOrder.kind.in_(AUTO_KINDS),
+                          StandingOrder.status == "active")
+                  .distinct().all()]
+    results: list[dict] = []
+    for owner_id in owners:
+        try:
+            with SessionLocal() as db:
+                address = _owner_wallet(db, owner_id)
+                results.append({"owner_id": owner_id,
+                                **evaluate(db, owner_id, address,
+                                           kinds=AUTO_KINDS)})
+        except Exception as e:  # one owner's failure never stops the pass
+            log.exception("standing-order run failed for owner %s", owner_id)
+            results.append({"owner_id": owner_id, "checked": 0, "events": [],
+                            "error": str(e)[:200]})
+    return results
+
+
+def _owner_wallet(db: Session, owner_id: int) -> str:
+    row = db.get(ApiKey, owner_id)
+    return (row.wallet_address or "").lower() if row else ""
+
+
+async def _loop() -> None:
+    await asyncio.sleep(FIRST_RUN_DELAY_SECONDS)
+    while True:
+        try:
+            for result in await asyncio.to_thread(run_due):
+                for event in result.get("events", []):
+                    if event.get("fired"):
+                        log.info("standing order %s filed proposal %s",
+                                 event["order_id"], event.get("proposal_id"))
+        except Exception:
+            log.exception("standing-order scheduler failed")
+        await asyncio.sleep(
+            max(MIN_INTERVAL_SECONDS, STANDING_ORDERS_INTERVAL_SECONDS))
+
+
+def start() -> asyncio.Task:
+    return asyncio.create_task(_loop(), name="standing_orders")
+
+
+def stop(task: asyncio.Task) -> None:
+    task.cancel()
 
 
 def _fire(db: Session, owner_id: int, row: StandingOrder, side: str,

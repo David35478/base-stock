@@ -38,6 +38,16 @@ _STATEMENTS = [
     # Slippage carried into every prepared swap leg.
     "ALTER TABLE execution_legs ADD COLUMN IF NOT EXISTS min_out_base_units BIGINT",
     "ALTER TABLE execution_legs ADD COLUMN IF NOT EXISTS slippage_bps NUMERIC(8, 2)",
+    # A per-user agent wallet the manager signs with (automatic execution).
+    "CREATE TABLE IF NOT EXISTS agent_wallets ("
+    " id SERIAL PRIMARY KEY,"
+    " owner_id INTEGER NOT NULL UNIQUE,"
+    " address VARCHAR(64) NOT NULL,"
+    " keystore TEXT NOT NULL,"
+    " enabled BOOLEAN NOT NULL DEFAULT TRUE,"
+    " created_at TIMESTAMPTZ DEFAULT now(),"
+    " last_used_at TIMESTAMPTZ)",
+    "CREATE INDEX IF NOT EXISTS ix_agent_wallets_owner_id ON agent_wallets (owner_id)",
 ]
 
 

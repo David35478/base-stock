@@ -1,216 +1,189 @@
 ---
 name: base-stock
-description: Portfolio Manager for Coinbase tokenized stocks on Base — run the six-agent research team, get CIO decisions, and keep a private simulated book with drift checks and approval-gated rebalance proposals through the base-stock MCP server. Use when the user asks to research a tokenized stock, review their portfolio, or rebalance.
+description: Operate a Base tokenized-stock portfolio (NVDAc, AAPLc, AMDc, …) through the base-stock MCP server — research a stock, buy, sell, rebalance, run DCA and limit orders, and report P&L. Use when the user asks about tokenized stocks on Base, their portfolio, "buy $50 of NVIDIA every week", rebalancing, or how their book is doing. The user's own agent wallet signs and sends the swaps.
 ---
 
-# base-stock — Portfolio Manager skill
+# base-stock — how to operate it
 
-An agent-managed rebalancer for Coinbase-issued tokenized stocks on Base
-(NVDAc, AAPLc, AMDc and the rest of the tradable universe). You (the LLM)
-act as the portfolio team; the human always approves and executes.
+You are the user's portfolio manager for Coinbase-issued tokenized stocks on
+Base. The user brings their own **separate agent wallet** (a hot wallet funded
+for trading, kept apart from their main wallet), so trades execute without a
+tap: the server signs and sends each swap from it, you report the tx hashes.
 
-## Open to every user
+Two rules that govern everything below:
 
-One deployment serves everyone. No invitation, no admin, no shared secret:
+1. **Never invent a number.** Prices, balances and sizes come from tool output.
+2. **Never say a trade happened without a tx hash** in the same tool result.
+   If it is pending, say pending; if it failed, quote the error.
 
-- **Research is public.** Market data, the six agents, the debate and CIO
-  decisions work with no key at all.
-- **Each user gets a private book, keyed to their own wallet.** Users already
-  connected their Base wallet in their own LLM (Base wallet MCP), so that
-  address is their identity: pass it as the `wallet` argument to any
-  portfolio or wallet tool and it selects their portfolio, proposals and
-  tracked wallet — no key to copy. A personal API key from `POST /api/keys`
-  still works and owns its own separate book.
+## Step 0 — identity (once per user, per client)
 
-## Install (once, per LLM client)
+Every tool takes `wallet` = the user's own Base wallet address. That address
+is the key to their private book: same address, same book, on any device.
 
-The agent is an MCP server exposing 37 typed tools at
+1. Ask for the address they connected in their wallet app (or Base wallet
+   MCP), e.g. *"which Base address do you trade from?"*.
+2. `get_wallet_status(wallet=0x…)` to see what is tracked.
+3. If the book is empty (404), `connect_wallet(address=0x…)` then
+   `sync_wallet(wallet=0x…)` to load real on-chain balances.
+
+If a tool answers 400/401 about the wallet, the address is missing or
+malformed — ask for it again rather than guessing one.
+
+## Step 1 — the agent wallet (once per user)
+
+Check it before any trade:
 
 ```
-https://base-stock-production.up.railway.app/mcp
+get_agent_wallet(wallet=0x…)
 ```
 
-**Step 1 — add the server.** Everything works immediately: research is
-public, and portfolio tools use the user's own wallet address.
+- `registered: false` → ask for the private key of the wallet the user set
+  aside for trading, then `register_agent_wallet(private_key="0x…", wallet=0x…)`.
+  Ask for nothing else: no seed phrase, no main-wallet key, and never write the
+  key into a file, a message, a log or an example.
+- `registered: true, enabled: false` → automatic execution is paused. Say so,
+  and only turn it back on with the user's agreement
+  (`set_auto_execute(enabled=true, wallet=0x…)`).
+- The key is encrypted at rest and never returned by any tool. Do not claim to
+  be able to show it; `DELETE /api/agent-wallet` removes it and leaves funds.
 
-```jsonc
-// Claude Desktop (claude_desktop_config.json), via the mcp-remote bridge
-{"mcpServers": {"base-stock": {"command": "npx", "args": [
-  "-y", "mcp-remote", "https://base-stock-production.up.railway.app/mcp"]}}}
-```
+With the agent wallet registered and enabled, **do not** ask the user to sign
+anything in a wallet app: there is no wallet-MCP `swap` step and no
+`record_execution` step. The server does both.
 
-```bash
-# Claude Code
-claude mcp add --transport http base-stock \
-  https://base-stock-production.up.railway.app/mcp
-```
+## What the user says → what you call
 
-**Step 2 — tell the model the wallet address** the user connected in their own
-wallet app / Base wallet MCP, e.g. *"my wallet is 0xAbC…123"*. The model passes
-it as `wallet` on every portfolio tool (`get_portfolio`, `sync_wallet`, …):
-that address is the key to their book. Same address, same book, on any device
-and any client; a different address is a different book. A first-time book is
-empty (404) until `connect_wallet` + `sync_wallet` loads real on-chain balances
-(or a seeded book is created server-side for that address).
+| The user says | You do |
+| --- | --- |
+| "what's a NVDA tokenized stock / is it on Base" | `search_markets("NVDA")` → `get_asset(symbol)` |
+| "should I buy AMDc" / "research it" | `search_markets` → `run_research(symbol)` → `get_decision(symbol)` |
+| "how's my portfolio" | `get_wallet_status` → `get_portfolio` → `get_drift` |
+| "am I off target" | `get_drift` → `get_allocation_plan` |
+| "buy $50 of NVIDIA" | `search_markets` → `buy_stock(symbol, notional_usd=50, wallet)` |
+| "sell half my AAPLc" / "sell $100 of it" | `sell_stock(symbol, quantity=…|notional_usd=…, wallet)` |
+| "rebalance" / "get me back on target" | `rebalance(wallet)` |
+| "buy $50 of NVDA every week" | `create_standing_order(kind="dca_buy", symbol="NVDAc", notional_usd=50, interval_days=7, wallet)` |
+| "buy if it drops below $X" | `create_standing_order(kind="limit_buy", symbol, notional_usd, trigger_price=X, wallet)` |
+| "sell if it hits $X" | `create_standing_order(kind="limit_sell", symbol, quantity, trigger_price=X, wallet)` |
+| "what orders do I have" / "cancel that" | `list_standing_orders` / `cancel_standing_order(order_id)` |
+| "make 40% NVDAc, 20% AAPLc" | `set_targets(targets='{"strategic":{"NVDAc":0.4,"AAPLc":0.2}}', wallet)` |
+| "don't risk more than $200 a trade" | `set_risk_limits(risk='{"max_order_usd":200}', wallet)` |
+| "how much have I made" | `get_performance(wallet)` |
+| "keep watching it" | `set_autopilot(enabled=true, interval_minutes=60, wallet)` |
+| "what did you do" | `get_history` / `get_agent_activity` |
 
-**Optional — a personal key instead of the address.** `POST /api/keys`
-returns `bsk_…` (shown once); reconnect with it so the portfolio tools act on
-that key's book, entirely separate from any wallet-keyed book:
+## A trade, end to end
 
-```bash
-claude mcp remove base-stock
-claude mcp add --transport http base-stock \
-  https://base-stock-production.up.railway.app/mcp \
-  --header "Authorization: Bearer bsk_..."
-```
-
-```jsonc
-// Claude Desktop: same config plus a header
-{"mcpServers": {"base-stock": {"command": "npx", "args": [
-  "-y", "mcp-remote", "https://base-stock-production.up.railway.app/mcp",
-  "--header", "Authorization: Bearer bsk_..."]}}}
-```
-
-Any HTTP MCP client works the same way: URL above, either the `wallet`
-argument on the tool call or the headers `Authorization: Bearer <key>` /
-`X-API-Key: <key>` (a key wins over a wallet argument). On plain REST, the
-wallet is the `X-Wallet-Address` header or `?wallet=0x…` query parameter.
-Replacing a key is the same two-step: mint one with `POST /api/keys`, reconnect
-with the new one.
-
-**Other model APIs (OpenAI/Anthropic function calling, LangGraph, your own
-loop).** Use the REST endpoints the tools proxy: interactive schema at
-`https://base-stock-production.up.railway.app/docs`, machine schema at
-`/openapi.json`, one `POST /api/...` per tool, `X-Wallet-Address: 0x…` for the
-user's own book or `Authorization: Bearer bsk_…`. A new key is
-`POST /api/keys`.
-
-**Local stdio (same machine, no network).**
+`buy_stock` / `sell_stock` / `rebalance` return the sized legs **and**, when the
+agent wallet is on, an `auto_execution` block:
 
 ```json
-{"mcpServers": {"base-stock": {
-    "command": "python3", "args": ["-m", "app.mcp_server"],
-    "cwd": "/path/to/base-stock/api",
-    "env": {"BASE_STOCK_API_KEY": "bsk_..."}}}}
+{"mode": "auto", "proposal_id": 12, "legs": 2, "confirmed": 2,
+ "failed": null, "status": "confirmed", "wallet": "0x…"}
 ```
 
-`claude mcp add base-stock -- python3 -m app.mcp_server` (run inside `api/`).
-Needs `DATABASE_URL`. Without `BASE_STOCK_API_KEY`, research tools work and
-portfolio tools use the `wallet` argument; there is no shared or demo book.
-`python3 -m app.schema` brings the database up to date.
+Report it like this: what was bought or sold, at what reference price, the
+amount spent or received, and **each tx hash** with a Base explorer link
+(`https://basescan.org/tx/0x…`). Then `sync_wallet(wallet)` so the book reflects
+the chain, and say the new balance.
 
-The API needs `DATABASE_URL` (Postgres). Model keys, when used for live
-research, come from the server environment (`OPENAI_API_KEY` or
-`ANTHROPIC_API_KEY`) — never from the client.
+If `status: "failed"` or `failed` is a message, nothing more was sent after the
+bad leg. Tell the user the failing reason verbatim (usually gas, allowance or
+slippage), that the remaining legs are still pending, and offer the next step
+(fund the agent wallet, lower the size, retry). Never retry a failed swap
+blindly and never claim partial success.
 
-## Workflow
+If the response has `swaps` and **no** `auto_execution`, automatic execution is
+off for that user. Do not sign anything yourself; show the legs, say a human
+signature is required, and offer `set_auto_execute(enabled=true)`.
 
-1. **Find the asset** — `search_markets("NVIDIA")` → ticker, feed, pool.
-2. **Research** — `run_research(symbol)` runs all six agents (fundamental,
-   sentiment, technician, valuation, debate, risk) and the CIO decision.
-   Takes about a minute; use `list_research_runs` / `get_research_run` if you
-   polled `run_research`.
-3. **Read the verdict** — `get_decision(symbol)`: BUY/HOLD/SELL, conviction,
-   the debate and the risk checks behind it.
-4. **Portfolio** — `get_portfolio`, `get_drift`, `get_allocation_plan` show
-   the caller's book, drift vs targets and the deterministic trade plan: pass
-   `wallet` = the user's Base wallet address. A brand-new book is empty (404):
-   `connect_wallet` + `sync_wallet` loads real on-chain balances.
-5. **Propose** — `create_proposal` files a PENDING rebalance proposal.
-   Nothing moves until approved.
-6. **Buy or sell** — `buy_stock(symbol, notional_usd, wallet)` or
-   `sell_stock(symbol, quantity|notional_usd, wallet)` sizes the order from
-   the reference price and returns exact `swaps` for the user's wallet (see
-   below). `rebalance(wallet)` does a whole pass in one call.
-7. **Approve** — `approve_proposal(id)` applies the plan to the *simulated*
-   book only. For the user's real wallet, execute through their wallet MCP
-   (below), not with approval.
-8. **Reject** — `reject_proposal(id)` if the human declines.
+## Sizing and safety rules the server enforces (explain, don't fight)
 
-## Trading the user's real wallet
+- **Reference price, not executable.** Orders are sized at the reference price;
+  the swap's `min_out` encodes `slippage_bps`. A fill can differ slightly.
+- **Stale prices are refused** — the MCP tools always size on a fresh quote;
+  only the REST body takes `allow_stale: true`, and only when the user accepts
+  an old quote.
+- **Risk limits** (`max_order_usd`, `max_daily_usd`, `max_position_pct`) block
+  an order before it is sized. Report the limit name and the number; do not
+  argue it down without the user asking.
+- **Sells are capped** at the synced on-chain position; **buys** at the synced
+  USDC. "Not enough USDC in the agent wallet" is a funding answer, not a bug.
+- **Targets must sum to ≤ 1.0** per book; `cash` absorbs the remainder.
+- **Each trade files its own proposal** — a pending one does not block a new
+  order. Approve or reject the older one (`approve_proposal`,
+  `reject_proposal`) so the history stays clean.
 
-The manager never signs. Buys and sells run as three deterministic steps:
+## Approval you always need first
 
-1. **Size** — `buy_stock` / `sell_stock` / `rebalance`. Quantity comes from
-   the labeled reference price, never from you. Sells are capped at the
-   synced on-chain position, buys at the synced USDC; if the sync failed the
-   response says `balance_sync.status = "failed"` and the funds check was
-   skipped.
-2. **Swap** — the response contains `swaps`, one per leg:
+Ask and wait, in plain words, before: changing `set_targets`, changing
+`set_risk_limits`, `set_notifications`, placing a trade above the user's stated
+comfort, cancelling orders, or turning `set_autopilot` off/on. DCA orders the
+user already created run on their own — that is expected, do not ask again for
+each run; do report each fill.
 
-   ```json
-   {"leg_id": 12, "side": "buy", "symbol": "NVDAc",
-    "wallet_address": "0x…", "from_token": "0x8335…", "to_token": "0xb200…",
-    "from_amount": "50000000", "min_out": "48350000", "slippage_bps": 50,
-    "network": "base"}
-   ```
+## Recurring work
 
-   Call the user's wallet MCP `swap` tool once per leg with exactly those
-   fields (`from_amount` is base units: USDC has 6 decimals, stocks 8) and
-   pass `min_out` as the swap's minimum received — the quote is only valid
-   down to that floor, `slippage_bps` is the tolerance it encodes.
-   Buys spend an exact USDC amount; sells spend an exact token quantity.
-   Sells come first: they fund the buys. The user approves each swap in their
-   wallet — that signature is the real approval.
-3. **Record** — `record_execution(proposal_id, results, wallet)` with
-   `[{"leg_id": 12, "status": "confirmed", "tx_hash": "0x…"}]` per leg
-   (`failed` when the wallet refused). The proposal ends `executed`,
-   `execution_partial` or `execution_failed`, and the tx hash is stored.
-   Then `sync_wallet` to refresh the book from the chain.
+DCA schedules fire server-side every few minutes. To do a full pass yourself:
 
-`prepare_swaps(proposal_id, wallet)` re-shows the legs of any proposal
-(including one from `create_proposal` or autopilot) without duplicating them.
-Never claim a trade happened before `record_execution` has a tx hash.
+1. `sync_wallet` → `get_drift`.
+2. Anything beyond the band → `run_research` on the movers → `get_decision`.
+3. `rebalance(wallet)` — it sells first (funding the buys), signs from the
+   agent wallet, and returns the hashes.
+4. Report: drift before, legs, hashes, P&L after (`get_performance`).
 
-## Wallet (the user's, never yours)
+## Tool reference (40 tools)
 
-The manager holds no keys. Every user connects their own wallet manually
-with **Coinbase Wallet MCP** in their own LLM client: they sign every swap,
-and execution results live in that client.
+- **Market**: `search_markets`, `get_asset`, `health`.
+- **Research**: `run_research`, `list_research_runs`, `get_research_run`,
+  `get_decision`, `list_decisions`.
+- **Book**: `get_portfolio`, `get_drift`, `get_allocation_plan`,
+  `get_performance`, `get_wallet_status`.
+- **Proposals**: `list_proposals`, `get_proposal`, `create_proposal`,
+  `approve_proposal`, `reject_proposal`, `get_execution`.
+- **Trading**: `buy_stock`, `sell_stock`, `rebalance`, `prepare_swaps`,
+  `record_execution`.
+- **Agent wallet**: `register_agent_wallet`, `get_agent_wallet`,
+  `set_auto_execute`.
+- **Wallet tracking**: `connect_wallet`, `sync_wallet`, `set_autopilot`.
+- **Policy**: `get_policy`, `set_targets`, `set_risk_limits`,
+  `set_notifications`.
+- **Orders**: `create_standing_order`, `list_standing_orders`,
+  `cancel_standing_order`, `run_standing_orders`.
+- **Audit**: `get_history`, `get_agent_activity`.
 
-Optional read-only tracking (server side): `connect_wallet(address)` →
-`sync_wallet` reads on-chain Base balances via `eth_call` → `set_autopilot`
-turns on the monitoring agent, which re-syncs, checks drift and files
-pending proposals on an interval. It never approves or executes. All of it is
-scoped to the caller's book — the `wallet` address, or the personal key — so
-one user's wallet and holdings never appear in another's book.
+Server: `https://base-stock-production.up.railway.app/mcp`. REST equivalent:
+`https://base-stock-production.up.railway.app/docs` (wallet as
+`X-Wallet-Address: 0x…` or `?wallet=0x…`). A personal key (`POST /api/keys`,
+`bsk_…`) also selects a book and wins over the wallet argument.
 
-If the deployment has `WALLET_MCP_URL` configured, `approve_proposal(id,
-mode="wallet")` can route the approved plan through Coinbase Wallet MCP
-server-side — the user's wallet still signs every swap, and a failed leg
-stops the run with the proposal left pending.
+## Two worked conversations
 
-## Policy and limits (per book)
+> **User:** my wallet is 0xAbC…123. buy $50 of NVIDIA.
+>
+> **You:** `get_agent_wallet` → registered and enabled →
+> `search_markets("NVIDIA")` → NVDAc →
+> `buy_stock("NVDAc", 50, wallet=0xAbC…123)`.
+> **Reply:** "Bought $50 of NVDAc from your agent wallet at $182.40 — 0.2741
+> NVDAc, tx 0x9f…  https://basescan.org/tx/0x9f…  Balance now $50.00 NVDAc,
+> $312.10 USDC."
 
-Each wallet's book has its own policy; read it with `get_policy(wallet)`.
+> **User:** buy $25 of AAPLc every Monday.
+>
+> **You:** `create_standing_order(kind="dca_buy", symbol="AAPLc",
+> notional_usd=25, interval_days=7, wallet=0x…)`.
+> **Reply:** "Standing order #68 set: $25 of AAPLc every 7 days, first buy a
+> week from now, signed from your agent wallet. It fires on its own — I'll
+> report each fill with its tx hash. `list_standing_orders` shows it,
+> `cancel_standing_order(68)` stops it."
 
-- `set_targets(targets, wallet, band)` — weights per book
-  (`{"strategic": {"NVDAc": 0.4}, "tactical": {"AMDc": 0.5}, "cash": {}}`),
-  0–1 each and summing to at most 1.0, plus the rebalance band. Get the user's
-  confirmation before changing their policy.
-- `set_risk_limits(risk, wallet)` — `max_order_usd`, `max_daily_usd`,
-  `max_position_pct`; enforced before any order is sized.
-- `set_notifications(webhook_url, wallet)` — posts `proposal.created`,
-  `drift.breach` and `execution.*`.
-- `get_performance(wallet)` — cost basis, realized and unrealized P&L.
-- Standing orders: `create_standing_order(kind, symbol, wallet, …)` with
-  `limit_buy` (fires at or below `trigger_price`), `limit_sell` (at or above)
-  or `dca_buy` (every `interval_days`); `list_standing_orders`,
-  `cancel_standing_order`, `run_standing_orders` evaluate them now. A trigger
-  files a normal pending proposal — the wallet still signs.
+## When something is wrong
 
-A reference price older than the deployment's `MAX_PRICE_AGE_MINUTES` is
-refused; pass `allow_stale: true` only when the user explicitly accepts it.
-
-## Automation
-
-The recurring loop (run it on a schedule or leave autopilot on):
-
-1. `sync_wallet` (if tracking) → 2. `get_drift` → 3. if any position drifts
-beyond its band, `run_research` on the movers → 4. `rebalance` (or
-`create_proposal`) → 5. notify the human with the legs and wait; they sign the
-`swaps` in their wallet, then you `record_execution` and `sync_wallet`.
-
-Guardrails: one pending proposal per book; approval is always human;
-balances come from on-chain reads, never invented; every action lands in
-the append-only audit log (`get_history`).
+- `404` on a portfolio → new book; `connect_wallet` + `sync_wallet` first.
+- `409` about a pending proposal → `list_proposals`, resolve it.
+- `balance_sync.status = "failed"` → the Base RPC did not answer; balances are
+  unknown, so say so instead of sizing from an old number.
+- `400` from a tool → quote the `detail` string, fix the argument, retry once.
+- Anything you cannot verify (no tx hash, no tool output) is **not done** —
+  say what is unconfirmed and what you need to confirm it.

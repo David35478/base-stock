@@ -242,6 +242,113 @@ def execute_proposal(db: Session, proposal: ProposalRow, address: str,
             "failed": failed, "status": "failed" if failed else "confirmed"}
 
 
+def execute_proposal_agent(db: Session, proposal: ProposalRow,
+                           rpc=None, account=None) -> dict:
+    """Sign and send a proposal's swaps from the owner's own agent wallet.
+
+    The legs were sized and given a slippage floor by `trading.prepare`, and
+    those exact legs are reused, never re-derived: a leg without `min_out` is
+    refused rather than swapped blind. A failed leg stops the run and the
+    remaining legs stay `pending`; confirmed legs are never re-sent.
+    """
+    from . import agent_wallet, dex
+
+    row = agent_wallet.get(db, proposal.owner_id)
+    if row is None:
+        raise ExecutionError("no agent wallet registered for automatic execution")
+    if not row.enabled:
+        raise ExecutionError("automatic execution is disabled for this agent wallet")
+    acct = account or agent_wallet.account(db, proposal.owner_id)
+    rpc = rpc or dex.BaseRpc()
+
+    tracked = (db.query(WalletAccount)
+                 .filter_by(owner_id=proposal.owner_id).one_or_none())
+    if tracked is None or not tracked.verified:
+        raise ExecutionError("the agent wallet is not the verified account of this book")
+
+    rows = (db.query(ExecutionLeg).filter_by(proposal_id=proposal.id)
+              .order_by(ExecutionLeg.id).all())
+    if not rows:
+        legs = swap_legs(proposal.plan_payload.get("orders", []), decimals_for(db))
+        rows = [ExecutionLeg(proposal_id=proposal.id, **leg, status="pending")
+                for leg in legs]
+        db.add_all(rows)
+        db.commit()
+        for r in rows:
+            db.refresh(r)
+
+    executed, failed = 0, None
+    for leg in rows:
+        if failed:
+            continue
+        if leg.status == "confirmed":
+            executed += 1
+            continue
+        if leg.min_out_base_units is None or int(leg.min_out_base_units) <= 0:
+            failed = (f"leg {leg.id} has no slippage floor; refusing to swap "
+                      "without a min_out")
+            leg.status = "failed"
+            leg.raw_response = {"error": failed}
+            db.commit()
+            continue
+        try:
+            tx_hash = dex.swap(rpc, acct, leg.from_token, leg.to_token,
+                               int(leg.from_amount_base_units),
+                               int(leg.min_out_base_units))
+            leg.tx_hash = tx_hash
+            leg.status = "confirmed"
+            leg.raw_response = {"signed_by": "agent_wallet", "tx_hash": tx_hash}
+            executed += 1
+        except Exception as e:  # noqa: BLE001 — one bad leg must not spend further
+            leg.status = "failed"
+            leg.raw_response = {"error": str(e)[:2000]}
+            failed = str(e)
+        db.commit()
+
+    if failed:
+        proposal.status = "execution_failed"
+    else:
+        proposal.status = "executed"
+    db.add(AuditLog(owner_id=proposal.owner_id, actor="execution",
+                    action="proposal.executed.agent_wallet", payload={
+                        "proposal_id": proposal.id, "wallet": row.address,
+                        "confirmed": executed, "failed": failed,
+                        "legs": len(rows)}))
+    db.commit()
+    return {"proposal_id": proposal.id, "mode": "auto", "legs": len(rows),
+            "confirmed": executed, "failed": failed,
+            "status": "failed" if failed else "confirmed",
+            "wallet": row.address}
+
+
+def auto_execute(db: Session, proposal: ProposalRow, rpc=None) -> dict | None:
+    """Run the proposal now when this owner registered an agent wallet.
+
+    Returns None when automatic execution is off, so the caller keeps the
+    normal prepare-and-approve flow. A chain failure is reported, not raised:
+    the proposal stays visible and its unspent legs stay pending.
+    """
+    from . import agent_wallet
+
+    row = agent_wallet.enabled_for(db, proposal.owner_id)
+    if row is None:
+        return None
+    try:
+        result = execute_proposal_agent(db, proposal, rpc=rpc)
+        agent_wallet.mark_used(db, proposal.owner_id)
+        return result
+    except Exception as e:  # noqa: BLE001
+        log.warning("automatic execution failed for proposal %s: %s",
+                    proposal.id, e)
+        db.add(AuditLog(owner_id=proposal.owner_id, actor="execution",
+                        action="proposal.auto_execution.error", payload={
+                            "proposal_id": proposal.id, "error": str(e)[:2000]}))
+        db.commit()
+        return {"proposal_id": proposal.id, "mode": "auto", "confirmed": 0,
+                "failed": str(e)[:500], "status": "failed",
+                "wallet": row.address}
+
+
 def leg_summary(rows: list[ExecutionLeg]) -> list[dict]:
     out = []
     for r in rows:

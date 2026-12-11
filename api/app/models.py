@@ -115,6 +115,25 @@ class WalletAccount(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class AgentWallet(Base):
+    """The user's own separate agent wallet: the manager signs swaps with it.
+
+    `keystore` is an eth-account keystore JSON (scrypt) under a deployment
+    secret; the private key is never stored in clear text or returned.
+    """
+
+    __tablename__ = "agent_wallets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(Integer, nullable=False, unique=True,
+                                          index=True)
+    address: Mapped[str] = mapped_column(String(64))
+    keystore: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class ExecutionLeg(Base):
     """One swap leg of a wallet-mode proposal execution, via Coinbase Wallet MCP.
 

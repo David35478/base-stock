@@ -28,3 +28,8 @@ MCP_ALLOWED_HOSTS = os.environ.get("MCP_ALLOWED_HOSTS", "")
 MAX_PRICE_AGE_MINUTES = float(os.environ.get("MAX_PRICE_AGE_MINUTES", "1440"))
 # Slippage tolerance carried into every prepared swap leg (min_out), in bps.
 SLIPPAGE_BPS = float(os.environ.get("SLIPPAGE_BPS", "50"))
+# How often the service itself checks due DCA schedules (seconds). The first
+# pass waits a short delay so startup is not blocked by a slow price lookup.
+STANDING_ORDERS_INTERVAL_SECONDS = float(
+    os.environ.get("STANDING_ORDERS_INTERVAL_SECONDS", "300")
+)

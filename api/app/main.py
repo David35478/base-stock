@@ -8,16 +8,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
-from . import (allocation, auth, autopilot, calc, config, execution, notify,
-               performance, policy, portfolio, schema, standing_orders, trading,
-               wallet)
+from . import (agent_wallet, allocation, auth, autopilot, calc, config, execution,
+               notify, performance, policy, portfolio, schema, standing_orders,
+               trading, wallet)
 from .agents import graph as research_graph
 from .agents.data import load_context
 from .agents.state import NODES
 from .db import Base, SessionLocal, engine
 from .models import (AgentReportRow, AgentRun, ApiKey, Asset, AuditLog, DecisionRow,
                      ExecutionLeg, Holding, ProposalRow, WalletAccount)
-from .schemas import (AssetOut, AutopilotIn, ExecutionRecordIn, HoldingIn,
+from .schemas import (AgentWalletEnabledIn, AgentWalletIn, AssetOut, AutopilotIn,
+                      ExecutionRecordIn, HoldingIn,
                       HoldingOut, KeyIn, PolicyNotifyIn, PolicyRiskIn,
                       PolicyTargetsIn, PortfolioOut, ProposalApproveIn,
                       RebalanceIn, StandingOrderIn, TradeIn, WalletConnectIn,
@@ -38,7 +39,8 @@ _fastapi_docs = {
         "stocks (B20) on Base. Market data and agent research are shared; each "
         "personal API key (POST /api/keys) owns one isolated simulated book, "
         "exposed to LLM apps at /mcp. Reference prices are not executable "
-        "market prices. No trading, no custody, no wallet keys."
+        "market prices. The manager holds no key by default; a user may register "
+        "their own separate agent wallet so trades execute automatically from it."
     ),
 }
 
@@ -47,13 +49,15 @@ _fastapi_docs = {
 async def lifespan(app: FastAPI):
     schema.ensure_schema()
     Base.metadata.create_all(engine)
-    task = autopilot.start()
+    autopilot_task = autopilot.start()
+    orders_task = standing_orders.start()
     # The mounted MCP app shares this process; its session manager must run.
     from .mcp_server import mcp as mcp_server
 
     async with mcp_server.session_manager.run():
         yield
-    autopilot.stop(task)
+    standing_orders.stop(orders_task)
+    autopilot.stop(autopilot_task)
 
 
 app = FastAPI(**_fastapi_docs, lifespan=lifespan)
@@ -439,6 +443,8 @@ def approve_proposal(proposal_id: int, body: ProposalApproveIn | None = None):
         r = _get_proposal(db, proposal_id)
         if r.status != "pending":
             raise HTTPException(409, f"proposal already {r.status}")
+        if mode == "auto":
+            return _approve_auto_mode(db, r)
         if mode == "wallet":
             return _approve_wallet_mode(db, r)
         orders = r.plan_payload.get("orders", [])
@@ -476,6 +482,29 @@ def _approve_wallet_mode(db, r: ProposalRow):
     legs = db.query(ExecutionLeg).filter_by(proposal_id=r.id).order_by(ExecutionLeg.id).all()
     return {"id": r.id, "status": r.status, "mode": "wallet",
             "wallet": acct.address, **result,
+            "legs": execution.leg_summary(legs)}
+
+
+def _approve_auto_mode(db, r: ProposalRow):
+    """Execute with the owner's own agent wallet: the manager signs, no wallet-app tap."""
+    acct = db.query(WalletAccount).filter_by(owner_id=r.owner_id).one_or_none()
+    if acct is None:
+        raise HTTPException(409, "no wallet on this book yet")
+    try:
+        trading.prepare(db, r, acct.address)
+    except trading.TradeError as e:
+        raise HTTPException(409, f"this proposal cannot be executed: {e}")
+    result = execution.auto_execute(db, r)
+    if result is None:
+        raise HTTPException(409, "no agent wallet registered: POST /api/agent-wallet with the private key of the wallet that trades for you")
+    r.decided_at = datetime.now(timezone.utc)
+    db.add(AuditLog(owner_id=r.owner_id, actor="user", action="proposal.approved",
+                    payload={"proposal_id": r.id, "mode": "auto",
+                             "auto_result": {k: v for k, v in result.items()
+                                             if k != "error"}}))
+    db.commit()
+    legs = db.query(ExecutionLeg).filter_by(proposal_id=r.id).order_by(ExecutionLeg.id).all()
+    return {"id": r.id, "status": r.status, "mode": "auto", **result,
             "legs": execution.leg_summary(legs)}
 
 
@@ -806,13 +835,18 @@ def _wallet_status(db) -> WalletStatusOut:
         return WalletStatusOut(address=None)
     positions = db.query(Holding).filter_by(label=wallet.WALLET_LABEL,
                                             owner_id=owner_id).count()
+    agent = agent_wallet.enabled_for(db, owner_id)
+    execution_text = (
+        f"automatic — the agent wallet {agent.address[:6]}…{agent.address[-4:]} "
+        "signs and sends swaps on Base" if agent else
+        "read-only — proposals wait for your approval")
     if not positions:
         return WalletStatusOut(
             address=acct.address, verified=acct.verified, autopilot=acct.autopilot,
             interval_minutes=acct.interval_minutes,
             last_sync_at=acct.last_sync_at.isoformat() if acct.last_sync_at else None,
             last_scan_at=acct.last_scan_at.isoformat() if acct.last_scan_at else None,
-            positions=0, total_value_usd=None)
+            positions=0, total_value_usd=None, execution=execution_text)
     pos = portfolio.load_positions(db, owner_id=owner_id)
     wallet_pos = [p for p in pos if p.book == "cash"] + [
         p for p in pos if p.book != "cash"]
@@ -827,6 +861,7 @@ def _wallet_status(db) -> WalletStatusOut:
         last_scan_at=acct.last_scan_at.isoformat() if acct.last_scan_at else None,
         positions=positions,
         total_value_usd=total,
+        execution=execution_text,
     )
 
 
@@ -834,6 +869,49 @@ def _wallet_status(db) -> WalletStatusOut:
 def wallet_status():
     with SessionLocal() as db:
         return _wallet_status(db)
+
+
+@app.get("/api/agent-wallet")
+def agent_wallet_status():
+    """Status of the user's own agent wallet. The address and expiry only;
+    the stored key is never returned."""
+    owner_id = _oid()
+    with SessionLocal() as db:
+        return agent_wallet.public(agent_wallet.get(db, owner_id))
+
+
+@app.post("/api/agent-wallet")
+def agent_wallet_register(body: AgentWalletIn):
+    """Register the user's own separate agent wallet so trades execute without a
+    wallet-app signature. The key is encrypted at rest (keystore) and used only
+    to sign this user's swaps on Base."""
+    owner_id = _oid()
+    with SessionLocal() as db:
+        try:
+            info = agent_wallet.register(db, owner_id, body.private_key,
+                                         enabled=body.enabled)
+        except agent_wallet.WalletKeyError as e:
+            raise HTTPException(400, str(e))
+        return info
+
+
+@app.post("/api/agent-wallet/enabled")
+def agent_wallet_set_enabled(body: AgentWalletEnabledIn):
+    """Turn automatic execution on or off without removing the key."""
+    owner_id = _oid()
+    with SessionLocal() as db:
+        try:
+            return agent_wallet.set_enabled(db, owner_id, body.enabled)
+        except agent_wallet.WalletKeyError as e:
+            raise HTTPException(404, str(e))
+
+
+@app.delete("/api/agent-wallet")
+def agent_wallet_delete():
+    """Forget the agent wallet key. Open proposals stay pending; funds are untouched."""
+    owner_id = _oid()
+    with SessionLocal() as db:
+        return agent_wallet.remove(db, owner_id)
 
 
 @app.post("/api/wallet/connect", response_model=WalletStatusOut, status_code=201)
