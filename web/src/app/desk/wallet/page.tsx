@@ -8,7 +8,7 @@ import {
   useDisconnect,
   useSignMessage,
   type WalletStatus,
-} from "../wallet-provider";
+} from "../../wallet-provider";
 
 const SYNC_MESSAGE = (address: string, ts: string) =>
   `Portfolio Manager: prove ownership of ${address} at ${ts}. Read-only tracking on Base. No trading, no transfers, no key access.`;

@@ -4,6 +4,9 @@
   "description": "Built with ML AI Code.",
   "main": "index.js",
   "scripts": {
+    "dev": "npm --prefix web run dev -- --hostname 0.0.0.0",
+    "build": "npm --prefix web run build",
+    "start": "npm --prefix web run start -- --hostname 0.0.0.0 --port 3000",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

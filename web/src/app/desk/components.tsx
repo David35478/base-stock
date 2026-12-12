@@ -18,7 +18,7 @@ export function NoWallet({ what = "your holdings" }: { what?: string }) {
         the meantime.
       </p>
       <Link
-        href="/wallet"
+        href="/desk/wallet"
         className="mt-3 inline-flex min-h-11 items-center rounded-sm border border-border bg-surface-2 px-3 text-xs text-text hover:border-accent hover:text-accent"
       >
         Connect a wallet <span aria-hidden="true">→</span>

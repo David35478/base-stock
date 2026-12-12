@@ -248,7 +248,7 @@ export default function RunDetailPage() {
     <div className="space-y-4">
       <header>
         <p className="text-[10px] uppercase tracking-widest text-muted">
-          <Link href="/research" className="hover:text-text">Research</Link> · Run #{run.run_id}
+          <Link href="/desk/research" className="hover:text-text">Research</Link> · Run #{run.run_id}
         </p>
         <h1 className="mt-1 flex flex-wrap items-center gap-2 text-2xl font-bold tracking-tight text-heading">
           {run.symbol}
