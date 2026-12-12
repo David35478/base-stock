@@ -35,13 +35,31 @@ describe("internal links resolve", () => {
     .flatMap((f) => hrefs(f).map((href) => ({ file: path.relative(process.cwd(), f), href })))
     .filter((l) => !isAsset(l.href));
 
-  it("finds links to check", () => {
-    expect(all.length).toBeGreaterThan(5);
+  it("has no link to the removed dashboard", () => {
+    const stale = all
+      .filter((l) => l.href.startsWith("/desk") || l.href.startsWith("/app"))
+      .map((l) => `${l.href} (${l.file})`);
+    expect(stale).toEqual([]);
+    expect(fs.existsSync(path.join(APP, "desk"))).toBe(false);
   });
 
   it("has a page.tsx for every linked route", () => {
     const broken = all.filter((l) => !routeExists(l.href)).map((l) => `${l.href} (${l.file})`);
     expect(broken).toEqual([]);
+  });
+});
+
+describe("in-page anchors resolve", () => {
+  const page = fs.readFileSync(path.join(APP, "page.tsx"), "utf8");
+  const targets = [...page.matchAll(/href="#([^"]+)"/g)].map((m) => m[1]);
+
+  it("finds section anchors", () => {
+    expect(targets.length).toBeGreaterThan(5);
+  });
+
+  it("has an element id for every anchor", () => {
+    const missing = targets.filter((id) => !page.includes(`id="${id}"`));
+    expect(missing).toEqual([]);
   });
 });
 

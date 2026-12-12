@@ -1,4 +1,3 @@
-import Link from "next/link";
 import "./site/site.css";
 import { Bogie, FramedScene, FeatureIcon, NAV_GLYPHS, Parade, StepArt } from "./site/art";
 import { CopyValue } from "./site/CopyValue";
@@ -38,8 +37,8 @@ const FEATURES: Array<{ icon: "debate" | "trade" | "clock" | "log"; name: string
 const STEPS = [
   {
     n: 1 as const,
-    title: "Connect your Base wallet",
-    text: "Your address is your identity. Same address, same book, on any assistant — nothing to sign up for.",
+    title: "Connect your Coinbase wallet",
+    text: "",
   },
   {
     n: 2 as const,
@@ -98,9 +97,6 @@ export default function BogyPage() {
             <a href="#how">How it works</a>
             <a href="#install">Install</a>
             <a href="#faq">FAQ</a>
-            <Link href="/desk" className="cta-mini">
-              Open the desk →
-            </Link>
           </nav>
         </div>
       </header>
@@ -186,7 +182,7 @@ export default function BogyPage() {
                   <span className="step-num">{s.n}</span>
                   <StepArt n={s.n} />
                   <h3>{s.title}</h3>
-                  <p>{s.text}</p>
+                  {s.text ? <p>{s.text}</p> : null}
                 </article>
               ))}
             </div>
@@ -255,15 +251,11 @@ export default function BogyPage() {
                     <span className="panel-val">none</span>
                   </div>
                 </div>
-                <p className="panel-note">
-                  Then start a chat and say: “My Base wallet is 0xYOURWALLET. Connect it and show my
-                  portfolio.”
-                </p>
                 <div className="prompt">
                   <span className="label">Try this first</span>
                   <code>
-                    My Base wallet is <b>0xYOURWALLET</b>. Connect it, show my portfolio, and buy{" "}
-                    <b>$100 of NVDAc</b> if the desk is bullish.
+                    Connect my Coinbase wallet, show my portfolio, and buy <b>$100 of NVDAc</b> if
+                    the desk is bullish.
                   </code>
                 </div>
                 <div className="prompt">
@@ -292,7 +284,6 @@ export default function BogyPage() {
                 <div className="need">
                   <p className="label">Before you start</p>
                   <ol>
-                    <li>A Base wallet address you already use.</li>
                     <li>USDC on Base, in that wallet or in your agent wallet.</li>
                     <li>Optionally, a separate agent wallet for hands-free trades.</li>
                   </ol>
@@ -335,8 +326,7 @@ export default function BogyPage() {
                 <summary>Can I see what it did and why?</summary>
                 <p>
                   Every research run, proposal, decision and execution is stored with its reasoning
-                  and transaction hash. The open desk at <Link href="/desk">/desk</Link> shows the same
-                  book, history and policy from a browser.
+                  and transaction hash. Ask your assistant for the same book, history and policy.
                 </p>
               </details>
               <details>
@@ -362,7 +352,6 @@ export default function BogyPage() {
               <a href="#about">About</a>
               <a href="#install">Install</a>
               <a href="#faq">FAQ</a>
-              <Link href="/desk">Open the desk</Link>
             </nav>
           </div>
           <p className="footer-small">

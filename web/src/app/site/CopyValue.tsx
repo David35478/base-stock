@@ -27,7 +27,7 @@ export function CopyValue({ value }: { value: string }) {
   return (
     <span className="copy-field">
       <span className="panel-val">{value}</span>
-      <button type="button" className="copy-btn" onClick={copy} aria-label={`Copy ${value}`}>
+      <button type="button" className="copy-btn" onClick={copy} aria-label="Copy">
         {copied ? "Copied" : "Copy"}
       </button>
     </span>
